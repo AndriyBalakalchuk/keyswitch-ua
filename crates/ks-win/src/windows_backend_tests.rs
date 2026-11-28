@@ -1800,7 +1800,17 @@ fn a_pointer_pressed_before_the_signs_leaves_the_text_and_takes_the_layout_back(
 
 /// A fake whose Russian layout types `character` on the slash key, with Shift when `shift_state` says so.
 fn russian_slash_types(character: &str, shift_state: u32) -> Arc<FakeWindowsAPI> {
-    let api = FakeWindowsAPI::plain();
+    slash_types(FakeWindowsAPI::plain(), character, shift_state)
+}
+
+/// `russian_slash_types` for the field of Notepad of Windows 11 (`SLOW_INPUT_FIELD_CLASSES`).
+fn notepad_slash_types(character: &str, shift_state: u32) -> Arc<FakeWindowsAPI> {
+    let api = slash_types(FakeWindowsAPI::with_clipboard(), character, shift_state);
+    api.state().window_classes.insert(WINDOWS_FAKE_HWND, SLOW_INPUT_FIELD_CLASSES[0].to_owned());
+    api
+}
+
+fn slash_types(api: Arc<FakeWindowsAPI>, character: &str, shift_state: u32) -> Arc<FakeWindowsAPI> {
     let mut state = api.state();
     state.keys_by_character.insert((character.chars().next().unwrap(), RUSSIAN_HKL), (VK_OEM_2, SCAN_CODE_SLASH, shift_state));
     state.translation.insert((VK_OEM_2, RUSSIAN_HKL), character.to_owned());
@@ -1843,6 +1853,79 @@ fn a_sign_kept_after_a_converted_word_goes_with_its_letters() {
     assert_eq!(
         keys,
         [(true, SCAN_CODE_A), (false, SCAN_CODE_A), (true, SCAN_CODE_LEFT_SHIFT), (true, SCAN_CODE_SLASH), (false, SCAN_CODE_SLASH), (false, SCAN_CODE_LEFT_SHIFT)]
+    );
+}
+
+/// The events of the one call a correction typed, but its Backspaces: each as pressed, scan code or character, and
+/// whether it is a character (`KEYEVENTF_UNICODE`).
+fn typed_after_the_backspaces(api: &FakeWindowsAPI) -> Vec<(bool, u32, bool)> {
+    let sent = api.sent();
+    assert_eq!(sent.len(), 1);
+    sent[0].iter().filter(|item| item.virtual_key != VK_BACK).map(|item| (item.pressed, item.scan_code, item.unicode)).collect()
+}
+
+fn character(text: &str) -> u32 {
+    u32::from(text.encode_utf16().next().unwrap())
+}
+
+/// In Notepad of Windows 11 the sign kept after `rfr,` needs Shift on the Russian layout's key: it goes as its character,
+/// in the same call, and the letters stay keys.
+#[test]
+fn in_notepad_a_sign_that_needs_shift_goes_as_its_character() {
+    let api = notepad_slash_types(",", VK_KEY_SCAN_SHIFT);
+    let subject = backend(&api);
+    let comma = key_with(SCAN_CODE_SEMICOLON, ",", [",", "б"], 0);
+    let strokes = [key_event()];
+    subject.inject_correction(Injection { boundary: Some(&comma), source_group: Some(0), ..injection(&strokes, 1) }).unwrap();
+    assert_eq!(api.requests(), [RUSSIAN_HKL]);
+    let comma = character(",");
+    assert_eq!(typed_after_the_backspaces(&api), [(true, SCAN_CODE_A, false), (false, SCAN_CODE_A, false), (true, comma, true), (false, comma, true)]);
+}
+
+/// One character to a correction there: of a capital and a sign the sign, of two capitals or two signs the first; the
+/// others keep KeySwitch's Shift around them, and a capital typed small is the word still.
+#[test]
+fn in_notepad_one_key_of_a_correction_goes_as_its_character() {
+    let capital = KeyEvent { state: SHIFT_MASK, character: "A".to_owned(), characters: vec!["A".to_owned(), "Ф".to_owned()], ..key_event() };
+    let colon = KeyEvent { state: SHIFT_MASK, ..key_with(SCAN_CODE_SEMICOLON, "Ж", [":", "Ж"], 1) };
+    let shifted = |scan_code| [(true, SCAN_CODE_LEFT_SHIFT, false), (true, scan_code, false), (false, scan_code, false), (false, SCAN_CODE_LEFT_SHIFT, false)];
+    let as_character = |text| [(true, character(text), true), (false, character(text), true)];
+    // A capital and a sign: the sign.
+    let api = notepad_slash_types(",", VK_KEY_SCAN_SHIFT);
+    let comma = key_with(SCAN_CODE_SEMICOLON, ",", [",", "б"], 0);
+    let strokes = [capital.clone()];
+    backend(&api).inject_correction(Injection { boundary: Some(&comma), source_group: Some(0), ..injection(&strokes, 1) }).unwrap();
+    assert_eq!(typed_after_the_backspaces(&api), [shifted(SCAN_CODE_A).as_slice(), &as_character(",")].concat());
+    // Two capitals: the first.
+    let api = notepad_slash_types(",", VK_KEY_SCAN_SHIFT);
+    let strokes = [capital.clone(), capital];
+    backend(&api).inject_correction(injection(&strokes, 1)).unwrap();
+    assert_eq!(typed_after_the_backspaces(&api), [as_character("Ф").as_slice(), &shifted(SCAN_CODE_A)].concat());
+    // Two signs: the first.
+    let api = notepad_slash_types(",", VK_KEY_SCAN_SHIFT);
+    let strokes = [colon.clone(), colon];
+    backend(&api).inject_correction(injection(&strokes, 0)).unwrap();
+    assert_eq!(typed_after_the_backspaces(&api), [as_character(":").as_slice(), &shifted(SCAN_CODE_SEMICOLON)].concat());
+}
+
+/// While the user holds Shift, the small letters typed there have it let go around them, and the first goes as its
+/// character instead. A character of two UTF-16 units, which one event does not carry, stays a key.
+#[test]
+fn in_notepad_a_letter_typed_under_a_held_shift_or_a_long_character() {
+    let api = notepad_slash_types(",", VK_KEY_SCAN_SHIFT);
+    let subject = backend(&api);
+    subject.inner.hook.lock().unwrap().pressed.insert(VK_LSHIFT);
+    let strokes = [key_event(), key_event()];
+    subject.inject_correction(injection(&strokes, 1)).unwrap();
+    let let_go = [(false, SCAN_CODE_LEFT_SHIFT, false), (true, SCAN_CODE_A, false), (false, SCAN_CODE_A, false), (true, SCAN_CODE_LEFT_SHIFT, false)];
+    assert_eq!(typed_after_the_backspaces(&api), [[(true, character("ф"), true), (false, character("ф"), true)].as_slice(), &let_go].concat());
+    let api = notepad_slash_types(",", VK_KEY_SCAN_SHIFT);
+    let wide = KeyEvent { state: SHIFT_MASK, characters: vec!["A".to_owned(), "😀".to_owned()], ..key_event() };
+    let strokes = [wide];
+    backend(&api).inject_correction(injection(&strokes, 1)).unwrap();
+    assert_eq!(
+        typed_after_the_backspaces(&api),
+        [(true, SCAN_CODE_LEFT_SHIFT, false), (true, SCAN_CODE_A, false), (false, SCAN_CODE_A, false), (false, SCAN_CODE_LEFT_SHIFT, false)]
     );
 }
 

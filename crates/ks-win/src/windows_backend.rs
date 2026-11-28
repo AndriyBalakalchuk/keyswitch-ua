@@ -376,6 +376,16 @@ pub fn remote_input_application(application: &str) -> bool {
     REMOTE_INPUT_APPLICATIONS.iter().any(|client| name.contains(client))
 }
 
+/// The events that type `character` as itself (`KEYEVENTF_UNICODE`), KeySwitch's own; None unless it is one UTF-16 unit,
+/// which one event carries.
+fn character_inputs(character: &str) -> Option<Vec<NativeInput>> {
+    let mut units = character.encode_utf16();
+    let (Some(unit), None) = (units.next(), units.next()) else {
+        return None;
+    };
+    Some([true, false].map(|pressed| NativeInput { scan_code: u32::from(unit), unicode: true, ..NativeInput::new(pressed) }).to_vec())
+}
+
 /// A thread the system refused.
 fn spawn_failed(error: std::io::Error) -> WindowsBackendError {
     failed(error.to_string())
@@ -1846,6 +1856,14 @@ impl Inner {
                     Some(keys) => self.strokes_inputs(keys.iter(), true, None),
                     None => self.strokes_inputs(literal.iter().copied(), true, None),
                 };
+                // Where the field handles keys late, the one key whose character depends on Shift goes as that character
+                // (`one_as_character`). Signs typed in their own layout, after a switch of their own, stay keys.
+                let mut typed = [replay_inputs.clone(), kept_inputs.clone(), boundary_inputs];
+                if self.slow_input_field() {
+                    let boundary_keys = literal_keys.as_deref().unwrap_or_default();
+                    self.one_as_character([(converted, Some(target_group)), (kept, Some(final_group)), (boundary_keys, None)], &mut typed);
+                }
+                let [replay_inputs, kept_inputs, boundary_inputs] = typed;
                 // Where the signs are typed in their own layout, a plan that converts no key has no keys of the new layout
                 // for the Backspaces to go with: they wait for the signs and go in their call. Sent before the switch,
                 // they left the signs a call of their own, and Notepad of Windows 11 lost the first of them or all:
@@ -2025,6 +2043,59 @@ impl Inner {
         }
     }
 
+    /// Whether `stroke` types its character in `rendered_group` with Shift down: as it was typed, a letter turned the other
+    /// way where Caps Lock is not as it was then.
+    fn shifted_for(&self, stroke: &KeyEvent, rendered_group: i32) -> bool {
+        let mut shifted = stroke.shift();
+        if pystr::isalpha(stroke.character_for(rendered_group)) {
+            shifted ^= stroke.caps_lock() != self.caps_lock.load(Ordering::Relaxed);
+        }
+        shifted
+    }
+
+    /// The place of typing is a field whose text service handles the keys sent to it late (`SLOW_INPUT_FIELD_CLASSES`).
+    fn slow_input_field(&self) -> bool {
+        self.api
+            .selection_api()
+            .is_some_and(|clipboard| SLOW_INPUT_FIELD_CLASSES.contains(&clipboard.window_class(self.input_place()).as_str()))
+    }
+
+    /// In a field that handles keys late (`slow_input_field`), one key of a correction whose character depends on Shift is
+    /// typed as that character (`KEYEVENTF_UNICODE`) in its place among the keys, `typed` holding the keys of `parts` in
+    /// their order (each a part's strokes and the group they are typed in, None for each stroke's own). Notepad of
+    /// Windows 11 with its spell check on, right after the user's typing, handles such a burst tens of milliseconds late,
+    /// and reads Shift and a character's text when it does: `rfr,` came out as `как.` in 10 of 10 tries, KeySwitch's
+    /// Shift up again by then, and a Shift held 60 ms turned the letters before it into capitals (`КАК,`). One character
+    /// among keys came out right every time (`как,`, `Фыва`); two in one burst came out both as the second (`ЖыЖв` for
+    /// `ФыЖв`), the `привет llllo` of 0.76.0 (a virtual machine, 29.11.2026). So only one, and a sign before a letter: a
+    /// wrong sign is another character, a capital typed small is the word still. A key the user typed again stays a key,
+    /// which the engine reads as typing.
+    fn one_as_character(&self, parts: [(&[KeyEvent], Option<i32>); 3], typed: &mut [Vec<Vec<NativeInput>>; 3]) {
+        let held = self.held_shift();
+        let mut chosen: Option<(usize, usize, Vec<NativeInput>, bool)> = None;
+        for (part, (strokes, group)) in parts.into_iter().enumerate() {
+            for (index, stroke) in strokes.iter().enumerate() {
+                let rendered_group = group.unwrap_or(stroke.group);
+                if held.is_none() && !self.shifted_for(stroke, rendered_group) {
+                    continue;
+                }
+                let character = stroke.character_for(rendered_group);
+                let Some(inputs) = character_inputs(character) else {
+                    continue;
+                };
+                let sign = !pystr::isalpha(character);
+                match chosen {
+                    Some((_, _, _, true)) => {}
+                    Some(_) if !sign => {}
+                    _ => chosen = Some((part, index, inputs, sign)),
+                }
+            }
+        }
+        if let Some((part, index, inputs, _)) = chosen {
+            typed[part][index] = inputs;
+        }
+    }
+
     /// The keys of one stroke. A capital typed while the user still holds Shift takes that Shift; a Shift of KeySwitch's own
     /// pressed and let go around it reached the window as extra Shift presses and let the held one go for it, and through a
     /// remote session (TeamViewer) the editor on the other computer opened its command palette in the middle of the word.
@@ -2032,11 +2103,7 @@ impl Inner {
     fn stroke_inputs(&self, stroke: &KeyEvent, synthetic: bool, group: Option<i32>, held: Option<u32>) -> Vec<NativeInput> {
         let marks = |input: NativeInput| NativeInput { synthetic, replayed: !synthetic, ..input };
         let mut result = Vec::with_capacity(4);
-        let rendered_group = group.unwrap_or(stroke.group);
-        let mut shifted = stroke.shift();
-        if pystr::isalpha(stroke.character_for(rendered_group)) {
-            shifted ^= stroke.caps_lock() != self.caps_lock.load(Ordering::Relaxed);
-        }
+        let shifted = self.shifted_for(stroke, group.unwrap_or(stroke.group));
         // Around the key: the Shift pressed before it, and its state after it.
         let around = match (shifted, held) {
             (true, None) => Some((true, SCAN_CODE_LEFT_SHIFT)),
