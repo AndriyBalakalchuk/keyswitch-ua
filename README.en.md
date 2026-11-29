@@ -24,7 +24,7 @@ layouts come from the active EN/RU system pair.
 [Verification, builds and releases](docs/verification.md) (guides in Russian)
 
 The latest published stable release is
-[0.76.0](https://github.com/olegius88/keyswitch/releases/tag/v0.76.0).
+[0.76.1](https://github.com/olegius88/keyswitch/releases/tag/v0.76.1).
 The changes are listed in [CHANGELOG.md](CHANGELOG.md) and the known defects
 of the release in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
@@ -224,16 +224,16 @@ layout.
 
 ## Install on Windows
 
-Download `KeySwitch-Setup-0.76.0-x64.exe` from the
-[published 0.76.0 release](https://github.com/olegius88/keyswitch/releases/tag/v0.76.0) and run
+Download `KeySwitch-Setup-0.76.1-x64.exe` from the
+[published 0.76.1 release](https://github.com/olegius88/keyswitch/releases/tag/v0.76.1) and run
 it. The per-user installation goes to `%LOCALAPPDATA%\Programs\KeySwitch` and
 does not require administrator privileges. The release also includes the
-portable `KeySwitch-0.76.0-windows-x64.zip` archive.
+portable `KeySwitch-0.76.1-windows-x64.zip` archive.
 
-Windows on Arm has a build of its own: `KeySwitch-Setup-0.76.0-arm64.exe` and
-`KeySwitch-0.76.0-windows-arm64.zip`. The x64 installer installs there too, but the
+Windows on Arm has a build of its own: `KeySwitch-Setup-0.76.1-arm64.exe` and
+`KeySwitch-0.76.1-windows-arm64.zip`. The x64 installer installs there too, but the
 program then runs under emulation. 32-bit Windows 10, which cannot run the x64 build,
-has an x86 one: `KeySwitch-Setup-0.76.0-x86.exe` and `KeySwitch-0.76.0-windows-x86.zip`.
+has an x86 one: `KeySwitch-Setup-0.76.1-x86.exe` and `KeySwitch-0.76.1-windows-x86.zip`.
 Each build updates itself with the installer of its own architecture.
 
 After launch, KeySwitch appears in the notification area. Left- or right-click
@@ -273,11 +273,11 @@ portable ZIP bundle the lexicons, KSLM and contextual model automatically.
 ## Install on macOS
 
 macOS 13 or newer is required. The
-[published 0.76.0 release](https://github.com/olegius88/keyswitch/releases/tag/v0.76.0)
+[published 0.76.1 release](https://github.com/olegius88/keyswitch/releases/tag/v0.76.1)
 carries two archives, and exactly one of them is needed:
 
-- `KeySwitch-0.76.0-macos-arm64.zip` — Mac with Apple silicon (M1 and later);
-- `KeySwitch-0.76.0-macos-x86_64.zip` — Mac with an Intel processor.
+- `KeySwitch-0.76.1-macos-arm64.zip` — Mac with Apple silicon (M1 and later);
+- `KeySwitch-0.76.1-macos-x86_64.zip` — Mac with an Intel processor.
 
 Unpack the archive and move `KeySwitch.app` to Applications. The application is
 signed with a Developer ID certificate and notarized by Apple, so it opens with an
@@ -382,12 +382,12 @@ Probe the system backend without opening the application window:
 
 ## Install the Debian package
 
-Download `keyswitch_0.76.0_amd64.deb` from the
-[published 0.76.0 release](https://github.com/olegius88/keyswitch/releases/tag/v0.76.0), then
+Download `keyswitch_0.76.1_amd64.deb` from the
+[published 0.76.1 release](https://github.com/olegius88/keyswitch/releases/tag/v0.76.1), then
 install it with:
 
 ```bash
-sudo apt install ./keyswitch_0.76.0_amd64.deb
+sudo apt install ./keyswitch_0.76.1_amd64.deb
 ```
 
 The package installs the required system dependencies and adds KeySwitch to the
@@ -864,7 +864,7 @@ target/train/ks-release --version X.Y.Z --field-root <tree with the typing> --fi
   input does not count as typing (the setting «Ввод от других программ»).
 - The 32-bit Windows build is tested, keystrokes included, on 64-bit Windows,
   where 32-bit programs run through WOW64: CI has no machine with 32-bit Windows.
-- The published Windows 0.76.0 Setup EXE is not signed with a publisher certificate.
+- The published Windows 0.76.1 Setup EXE is not signed with a publisher certificate.
 - macOS: the spelling autocorrection (in TextEdit, for example) can change a word
   at the space before KeySwitch does; KeySwitch then does not write over that
   edit and the word stays as it is. Turning autocorrection off in such an
