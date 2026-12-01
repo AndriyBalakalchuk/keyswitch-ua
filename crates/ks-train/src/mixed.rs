@@ -427,7 +427,7 @@ fn policy_of(resources: &Arc<Resources>, shared: &ks_context::context_policy::Sh
     let load = || ContextModel::load_artifact(model_path, &models_dir).map_err(|error| format!("{}: {}", model_path.display(), error.name));
     let mut model = load()?;
     if capturing {
-        let inner = load()?;
+        let inner = model.clone();
         let handle = spy.clone();
         model.answer = Some(Arc::new(move |item: &ContextEvidence| -> ContextPrediction {
             let result = inner.predict(item);

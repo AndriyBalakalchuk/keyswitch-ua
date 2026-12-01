@@ -78,16 +78,25 @@ fn features_with_readers_and_evidence(
     if feature_version == 1 {
         return Ok(result);
     }
+    use std::fmt::Write as _;
+    result.reserve(80);
+    let mut key = String::with_capacity(32);
     for (side, text, group) in [("source", &item.original, item.source_group), ("target", &item.alternative, 1 - item.source_group)] {
         let normalized = ks_text::normalize::nfc(pystr::slice(text, None, Some(PREFIX_MAX_CHARACTERS.to::<i64>())));
         let observed: Vec<char> = std::iter::once('^').chain(pystr::casefold(&normalized).chars()).collect();
         for order in 1..=MAX_PREFIX_CHARACTER_NGRAM_ORDER {
+            key.clear();
+            let _ = write!(&mut key, "{side}:prefix_char:{group}:{order}:");
+            let prefix_len = key.len();
             for start in 0..(observed.len() + 1).saturating_sub(order) {
-                let gram: String = observed[start..start + order].iter().collect();
-                let name = format!("{side}:prefix_char:{group}:{order}:{gram}");
-                let found = result.get(&name).copied().unwrap_or(0.0);
-                let total = found + 1.0;
-                result.insert(name, if PREFIX_CHARACTER_FEATURE_WEIGHT_CAP < total { PREFIX_CHARACTER_FEATURE_WEIGHT_CAP } else { total });
+                key.truncate(prefix_len);
+                key.extend(&observed[start..start + order]);
+                if let Some(found) = result.get_mut(&key) {
+                    let total = *found + 1.0;
+                    *found = if PREFIX_CHARACTER_FEATURE_WEIGHT_CAP < total { PREFIX_CHARACTER_FEATURE_WEIGHT_CAP } else { total };
+                } else {
+                    result.insert(key.clone(), 1.0);
+                }
             }
         }
     }
@@ -251,6 +260,9 @@ pub struct VersionedPrefixModel {
     /// The threshold of each direction of typing, by the layout group of the keys (`conversion_thresholds`), when the
     /// artifact has them; the scalar `conversion_threshold` is then the larger of the two.
     pub thresholds: Option<[f64; 2]>,
+    /// The prefix index lexicon named by the artifact (`prefix_lexicon`), when declared; absent falls back to
+    /// [`prefix_lexicon_of`].
+    pub lexicon: Option<PrefixLexicon>,
 }
 
 impl VersionedPrefixModel {
@@ -309,13 +321,12 @@ impl VersionedPrefixModel {
         self.feature_version == TERMS_PREFIX_FEATURE_VERSION.to::<i64>()
     }
 
-    /// The words its prefix index holds (`Resources::prefix_index`). A model of schema four is trained, measured and run
-    /// with every word of the language model, the supplement's among them. An older one runs with the index the program
-    /// has always given it, without the supplement: prefix_v2 was trained with the supplement, but users have run it
-    /// without since 0.37.0, and it stays as they know it.
+    /// The words its prefix index holds (`Resources::prefix_index`). When the artifact names `prefix_lexicon`
+    /// (`"plain"` or `"held"`), that lexicon stands; otherwise schema four uses every word of the language model
+    /// (`Held`) and older schemas use the plain onboard lexicon (`Plain`), keeping existing artifacts unchanged.
     #[must_use]
     pub fn prefix_lexicon(&self) -> PrefixLexicon {
-        prefix_lexicon_of(self.feature_version)
+        self.lexicon.unwrap_or_else(|| prefix_lexicon_of(self.feature_version))
     }
 
     pub fn load(path: &Path) -> Result<VersionedPrefixModel, LoadError> {
@@ -340,11 +351,12 @@ impl VersionedPrefixModel {
             return Err(LoadError::value("inconsistent prefix features"));
         }
         let thresholds = direction_thresholds(payload.get("conversion_thresholds"))?;
+        let lexicon = declared_lexicon(payload.get("prefix_lexicon"))?;
         let loaded = finish_load(artifact, feature_version, &format!("prefix-v{feature_version}-"))?;
         if thresholds.is_some_and(|both| both[0].max(both[1]).total_cmp(&loaded.model.conversion_threshold).is_ne()) {
             return Err(LoadError::value("inconsistent prefix thresholds"));
         }
-        Ok(VersionedPrefixModel { model: loaded.model, feature_version: loaded.feature_version, thresholds })
+        Ok(VersionedPrefixModel { model: loaded.model, feature_version: loaded.feature_version, thresholds, lexicon })
     }
 
     /// `VersionedPrefixModel.default()`: the installed prefix artifact in whichever schema it was accepted, or none.
@@ -362,6 +374,17 @@ fn direction_thresholds<'a, D: serde::Deserializer<'a>>(found: Option<D>) -> Res
     match <[f64; 2] as serde::Deserialize>::deserialize(found) {
         Ok(both) if both.iter().all(|value| (MIN_PREFIX_CONVERSION_THRESHOLD..=1.0).contains(value)) => Ok(Some(both)),
         _ => Err(LoadError::value("unsafe prefix threshold")),
+    }
+}
+
+/// `prefix_lexicon`, when the artifact declares one (`"plain"` or `"held"`).
+fn declared_lexicon<'a, D: serde::Deserializer<'a>>(found: Option<D>) -> Result<Option<PrefixLexicon>, LoadError> {
+    let Some(found) = found else {
+        return Ok(None);
+    };
+    match <String as serde::Deserialize>::deserialize(found).ok().and_then(|name| PrefixLexicon::named(&name)) {
+        Some(lexicon) => Ok(Some(lexicon)),
+        None => Err(LoadError::value("unsupported prefix lexicon")),
     }
 }
 
@@ -423,5 +446,17 @@ mod tests {
         no_kind.as_object_mut().unwrap().remove("kind");
         assert!(loaded(&no_kind).is_err());
         assert!(loaded(&json!([1])).is_err());
+        // Declared prefix_lexicon overrides schema default; unknown or non-string values are refused.
+        assert_eq!(loaded(&real()).unwrap().prefix_lexicon(), PrefixLexicon::Plain);
+        for (name, expected) in [("plain", PrefixLexicon::Plain), ("held", PrefixLexicon::Held)] {
+            let mut declared = real();
+            declared["prefix_lexicon"] = json!(name);
+            assert_eq!(loaded(&declared).unwrap().prefix_lexicon(), expected, "{name}");
+        }
+        for bad in [json!("unknown"), json!(42)] {
+            let mut declared = real();
+            declared["prefix_lexicon"] = bad;
+            assert!(loaded(&declared).is_err());
+        }
     }
 }

@@ -703,7 +703,7 @@ mod tests {
     fn model(feature_version: i64) -> VersionedPrefixModel {
         let weights = ks_context::flat_table::WeightTable::from_entries(vec![("bias", [0.0, 1.0, 0.0, 0.0])]);
         let model = ks_context::prefix_model::PrefixModel { weights, version: format!("prefix-v{feature_version}-000000000000"), conversion_threshold: 0.99 };
-        VersionedPrefixModel { model, feature_version, thresholds: None }
+        VersionedPrefixModel { model, feature_version, thresholds: None, lexicon: None }
     }
 
     #[test]

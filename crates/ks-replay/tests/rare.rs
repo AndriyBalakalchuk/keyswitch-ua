@@ -1555,7 +1555,7 @@ fn a_reading_the_replay_types_is_booked_as_the_engines_unless_the_user_made_it()
 fn schema_four_model() -> ks_context::VersionedPrefixModel {
     let weights = ks_context::flat_table::WeightTable::from_entries(vec![("bias", [0.0, 5.43, 0.0, 0.0])]);
     let model = ks_context::prefix_model::PrefixModel { weights, version: "prefix-v4-000000000000".to_owned(), conversion_threshold: 0.99 };
-    ks_context::VersionedPrefixModel { model, feature_version: 4, thresholds: Some([0.985, 0.99]) }
+    ks_context::VersionedPrefixModel { model, feature_version: 4, thresholds: Some([0.985, 0.99]), lexicon: None }
 }
 
 #[test]

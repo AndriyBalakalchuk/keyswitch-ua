@@ -56,7 +56,7 @@ pub fn features(item: &PrefixInput, sides: [&PrefixSide<'_>; 2]) -> indexmap::In
 pub(crate) fn features_with_evidence(item: &PrefixInput, sides: [&PrefixSide<'_>; 2], cached: [Option<PrefixEvidence>; 2]) -> indexmap::IndexMap<String, f64> {
     let original = pystr::casefold(&item.original);
     let alternate = pystr::casefold(&item.alternative);
-    let mut result = indexmap::IndexMap::new();
+    let mut result = indexmap::IndexMap::with_capacity(48);
     let mut put = |name: String, value: f64| {
         result.insert(name, value);
     };

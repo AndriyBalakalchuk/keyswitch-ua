@@ -102,7 +102,7 @@ fn schema_four_reads_the_lists_both_readings_scores_and_a_word_at_the_start() {
 #[test]
 fn a_model_of_schema_four_answers_only_with_the_term_lists() {
     let model = ks_context::prefix_model::PrefixModel { weights: ks_context::flat_table::WeightTable::from_entries(vec![("bias", [0.0, 5.43, 0.0, 0.0])]), version: "prefix-v4-000000000000".to_owned(), conversion_threshold: 0.99 };
-    let model = VersionedPrefixModel { model, feature_version: 4, thresholds: None };
+    let model = VersionedPrefixModel { model, feature_version: 4, thresholds: None, lexicon: None };
     assert!(model.needs_ortho() && model.needs_terms());
     // Its index holds every word of the language model, as it was trained.
     assert_eq!(model.prefix_lexicon(), PrefixLexicon::Held);

@@ -121,6 +121,7 @@ pub struct Replayer {
     recording: Option<Arc<Mutex<Recording>>>,
     default_settings: Arc<SettingsStore>,
     early_off_settings: Arc<SettingsStore>,
+    history: Arc<HistoryStore>,
     folder: PathBuf,
 }
 
@@ -179,6 +180,7 @@ impl Replayer {
         std::fs::create_dir_all(&folder).expect("a folder for the stores");
         let default_settings = mode_settings(folder.join("settings.json"), Mode::Default);
         let early_off_settings = mode_settings(folder.join("settings.json"), Mode::EarlyOff);
+        let history = Arc::new(HistoryStore::new(Some(folder.join("history.jsonl")), 200));
         Replayer {
             resource_dir: resources.resource_dir().to_path_buf(),
             models: models.clone(),
@@ -193,6 +195,7 @@ impl Replayer {
             recording: None,
             default_settings,
             early_off_settings,
+            history,
             folder,
         }
     }
@@ -244,7 +247,7 @@ impl Replayer {
         }
         let mut core = EngineCore::from_parts(EngineParts {
             settings,
-            history: Arc::new(HistoryStore::new(Some(self.folder.join("history.jsonl")), 200)),
+            history: self.history.clone(),
             backend: backend.clone(),
             learning: None,
             backend_label: "editor".to_owned(),

@@ -626,7 +626,14 @@ pub fn score_sequences(root: &Path, resources: &Arc<Resources>, tools: &Tools, s
     let first = &tools.portable;
     let shared = shared_ortho(resources, first);
     let models_dir = resources.resource_dir().join("models");
-    let load_context = |path: &Path| ContextModel::load_artifact(path, &models_dir).map_err(|error| format!("{}: {}", path.display(), error.name));
+    let context_cache: Mutex<BTreeMap<PathBuf, ContextModel>> = Mutex::new(BTreeMap::new());
+    let load_context = |path: &Path| -> Result<ContextModel, String> {
+        if let Some(model) = context_cache.lock().expect("context cache").get(path).cloned() {
+            return Ok(model);
+        }
+        let loaded = ContextModel::load_artifact(path, &models_dir).map_err(|error| format!("{}: {}", path.display(), error.name))?;
+        Ok(context_cache.lock().expect("context cache").entry(path.to_path_buf()).or_insert(loaded).clone())
+    };
     let load_prefix = |path: &Path| VersionedPrefixModel::load(path).map(Arc::new).map_err(|error| format!("{}: {}", path.display(), error.name));
     let (prefix_candidate, prefix_baseline, prefix_installed) = (load_prefix(&pairs.prefix_candidate)?, load_prefix(&pairs.prefix_baseline)?, load_prefix(&pairs.prefix_installed)?);
     // A prefix model that reads the term lists gets them built once for each profile, as its engine would build them, and

@@ -229,6 +229,9 @@ pub struct RecipeOptions {
     pub floor_model: Option<String>,
     pub floor_model_version: Option<String>,
     pub floor_threshold: Option<f64>,
+    /// Optional prefix index lexicon (`"plain"` or `"held"`) overriding the schema default both during frame generation
+    /// and in the emitted artifact's `prefix_lexicon` field.
+    pub prefix_lexicon: Option<String>,
 }
 
 impl RecipeOptions {
@@ -1602,6 +1605,12 @@ struct DirectionArtifact {
     conversion_thresholds: [f64; 2],
 }
 
+/// Optional explicit prefix lexicon declaration in the emitted artifact.
+#[derive(serde::Serialize)]
+struct LexiconArtifact {
+    prefix_lexicon: &'static str,
+}
+
 /// The fields of a record added to a tree that is an object.
 fn merged<T: serde::Serialize>(tree: &mut Value, fields: &T) -> Result<(), String> {
     match (tree.as_object_mut(), serde_json::to_value(fields).map_err(|error| error.to_string())?) {
@@ -1672,7 +1681,12 @@ pub fn fit(request: &PrefixRequest<'_>) -> Result<Value, String> {
     }
     let development_cells = check_cells(DEVELOPMENT, &parents[DEVELOPMENT], &options)?;
     let calibration_cells = check_cells(CALIBRATION, &parents[CALIBRATION], &options)?;
-    let maker = FrameMaker::new(request.root, request.resource_dir, feature_version, prefix_lexicon_of(feature_version), numbers.maximum_prefix_length, rules, request.jobs, request.frames_cache)?;
+    let declared_lexicon = match options.prefix_lexicon.as_deref() {
+        Some(name) => Some(PrefixLexicon::named(name).ok_or_else(|| format!("unknown prefix_lexicon: {name}"))?),
+        None => None,
+    };
+    let lexicon = declared_lexicon.unwrap_or_else(|| prefix_lexicon_of(feature_version));
+    let maker = FrameMaker::new(request.root, request.resource_dir, feature_version, lexicon, numbers.maximum_prefix_length, rules, request.jobs, request.frames_cache)?;
     let train_frames = maker.frames(TRAIN, &parents[TRAIN])?;
     // How many frames read a term list, and of the words typed as meant: what the closed lists leave.
     let term_names: HashSet<u32> = train_frames.names.iter().enumerate().filter(|(_, name)| name.starts_with("term:")).map(|(id, _)| id.to::<u32>()).collect();
@@ -1810,6 +1824,9 @@ pub fn fit(request: &PrefixRequest<'_>) -> Result<Value, String> {
             "version": version, "conversion_threshold": threshold, "weights_sha256": weight_digest, "weights": learned});
         if let Some(both) = directions {
             merged(&mut payload, &DirectionArtifact { conversion_thresholds: both })?;
+        }
+        if let Some(lexicon) = declared_lexicon {
+            merged(&mut payload, &LexiconArtifact { prefix_lexicon: lexicon.name() })?;
         }
         Ok(crate::artifact::canonical(&payload))
     };

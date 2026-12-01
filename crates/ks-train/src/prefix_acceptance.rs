@@ -1101,6 +1101,19 @@ pub fn run(request: &RunRequest<'_>) -> Result<AcceptanceReport, String> {
     let shared = crate::evaluate::shared_ortho(&resources, &portable);
     let models_dir = resources.resource_dir().join("models");
     let prefixes: Vec<Arc<VersionedPrefixModel>> = request.pairs.iter().map(|pair| VersionedPrefixModel::load(&pair.prefix).map(Arc::new).map_err(|error| format!("{}: {}", pair.prefix.display(), error.name))).collect::<Result<_, _>>()?;
+    // Load each distinct context model once before spawning workers: ContextModel clones share Arc-backed tables.
+    let mut context_by_path: BTreeMap<&Path, ContextModel> = BTreeMap::new();
+    let mut contexts: Vec<ContextModel> = Vec::with_capacity(request.pairs.len());
+    for pair in request.pairs {
+        let model = if let Some(existing) = context_by_path.get(pair.context.as_path()) {
+            existing.clone()
+        } else {
+            let loaded = ContextModel::load_artifact(&pair.context, &models_dir).map_err(|error| format!("{}: {}", pair.context.display(), error.name))?;
+            context_by_path.insert(pair.context.as_path(), loaded.clone());
+            loaded
+        };
+        contexts.push(model);
+    }
     // Each pair's indexes for each profile: those its prefix model runs with, unless the pair names others.
     let indexes: Vec<[Vec<Arc<PrefixIndex>>; 2]> = request
         .pairs
@@ -1129,20 +1142,12 @@ pub fn run(request: &RunRequest<'_>) -> Result<AcceptanceReport, String> {
     }
     let next = AtomicUsize::new(0);
     let done: Mutex<Vec<Vec<Replayed>>> = Mutex::new(vec![Vec::new(); request.pairs.len()]);
-    let failure: Mutex<Option<String>> = Mutex::new(None);
     std::thread::scope(|scope| {
         for worker in 0..request.jobs.max(1).min(tasks.len()) {
-            let (tasks, next, done, failure, plans, rows, tools, shared, indexes, prefixes, open, closed, models_dir) = (&tasks, &next, &done, &failure, &plans, &rows, &tools, &shared, &indexes, &prefixes, &open, &closed, &models_dir);
+            let (tasks, next, done, plans, rows, tools, shared, indexes, contexts, prefixes, open, closed) = (&tasks, &next, &done, &plans, &rows, &tools, &shared, &indexes, &contexts, &prefixes, &open, &closed);
             scope.spawn(move || {
                 while let Some(task) = tasks.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let pair = &request.pairs[task.pair];
-                    let model = match ContextModel::load_artifact(&pair.context, models_dir) {
-                        Ok(model) => model,
-                        Err(error) => {
-                            *failure.lock().expect("a worker finished") = Some(format!("{}: {}", pair.context.display(), error.name));
-                            break;
-                        }
-                    };
+                    let model = contexts[task.pair].clone();
                     let folder = std::env::temp_dir().join(format!("ks-acceptance-{}-{worker}", std::process::id()));
                     let terms = if task.part == Part::Closed { &closed[task.profile] } else { &open[task.profile] };
                     let mut replayer = Replayer::new(tools, lexicons[task.profile], shared.clone(), folder.clone(), model, Some(prefixes[task.pair].clone()), indexes[task.pair][task.profile].clone()).with_prefix_terms(terms.clone());
@@ -1160,9 +1165,6 @@ pub fn run(request: &RunRequest<'_>) -> Result<AcceptanceReport, String> {
             });
         }
     });
-    if let Some(error) = failure.into_inner().expect("the workers finished") {
-        return Err(error);
-    }
     let mut replayed = done.into_inner().expect("the workers finished");
     let mut pairs: BTreeMap<String, PairReport> = BTreeMap::new();
     for (index, pair) in request.pairs.iter().enumerate() {

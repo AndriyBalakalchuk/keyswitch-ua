@@ -46,10 +46,13 @@ impl Packed {
 
 fn probabilities(data: &Packed, row: usize, weights: &[f64], p: &mut [f64; ACTIONS]) {
     *p = [0.0; ACTIONS];
-    for position in data.offsets[row].to::<usize>()..(data.offsets[row + 1]).to::<usize>() {
-        let base = data.indices[position].to::<usize>() * ACTIONS;
-        for k in 0..ACTIONS {
-            p[k] += weights[base + k] * data.values[position];
+    let start = data.offsets[row].to::<usize>();
+    let end = data.offsets[row + 1].to::<usize>();
+    for (&index, &value) in data.indices[start..end].iter().zip(&data.values[start..end]) {
+        let base = index.to::<usize>() * ACTIONS;
+        let row_weights = &weights[base..base + ACTIONS];
+        for (slot, &weight) in p.iter_mut().zip(row_weights) {
+            *slot += weight * value;
         }
     }
     let mut maximum = p[0];
@@ -73,39 +76,69 @@ pub fn epoch(data: &Packed, weights: &mut [f64], accumulators: &mut [f64], rate:
     let mut p = [0.0; ACTIONS];
     for row in 0..data.rows() {
         probabilities(data, row, weights, &mut p);
-        for position in data.offsets[row].to::<usize>()..(data.offsets[row + 1]).to::<usize>() {
-            let base = data.indices[position].to::<usize>() * ACTIONS;
-            for (k, probability) in p.iter().enumerate() {
-                let target = if k == usize::from(data.labels[row]) { 1.0 } else { 0.0 };
-                let gradient = data.importance[row] * (probability - target) * data.values[position];
-                accumulators[base + k] += gradient * gradient;
-                weights[base + k] -= rate * gradient / accumulators[base + k].sqrt();
+        let label = usize::from(data.labels[row]);
+        let importance = data.importance[row];
+        let mut row_grad = [0.0_f64; ACTIONS];
+        for (k, (&probability, slot)) in p.iter().zip(&mut row_grad).enumerate() {
+            let target = if k == label { 1.0 } else { 0.0 };
+            *slot = importance * (probability - target);
+        }
+        let start = data.offsets[row].to::<usize>();
+        let end = data.offsets[row + 1].to::<usize>();
+        for (&index, &value) in data.indices[start..end].iter().zip(&data.values[start..end]) {
+            let base = index.to::<usize>() * ACTIONS;
+            let w_slice = &mut weights[base..base + ACTIONS];
+            let a_slice = &mut accumulators[base..base + ACTIONS];
+            for k in 0..ACTIONS {
+                let gradient = row_grad[k] * value;
+                a_slice[k] += gradient * gradient;
+                w_slice[k] -= rate * gradient / a_slice[k].sqrt();
             }
         }
     }
 }
 
+const PARALLEL_PREDICT_MIN_ROWS: usize = 16_384;
+const PARALLEL_PREDICT_MAX_THREADS: usize = 4;
+
 #[must_use]
 pub fn predict(data: &Packed, weights: &[f64]) -> Vec<f64> {
-    let mut output = vec![0.0; data.rows() * ACTIONS];
-    let mut p = [0.0; ACTIONS];
-    for row in 0..data.rows() {
-        probabilities(data, row, weights, &mut p);
-        output[row * ACTIONS..(row + 1) * ACTIONS].copy_from_slice(&p);
+    let rows = data.rows();
+    let mut output = vec![0.0; rows * ACTIONS];
+    let threads = if rows >= PARALLEL_PREDICT_MIN_ROWS {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(PARALLEL_PREDICT_MAX_THREADS)
+    } else {
+        1
+    };
+    if threads <= 1 {
+        for (row, dest) in output.as_chunks_mut::<ACTIONS>().0.iter_mut().enumerate() {
+            probabilities(data, row, weights, dest);
+        }
+        return output;
     }
+    let rows_per_chunk = rows.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (chunk_idx, slice) in output.chunks_mut(rows_per_chunk * ACTIONS).enumerate() {
+            let start_row = chunk_idx * rows_per_chunk;
+            scope.spawn(move || {
+                for (offset, dest) in slice.as_chunks_mut::<ACTIONS>().0.iter_mut().enumerate() {
+                    probabilities(data, start_row + offset, weights, dest);
+                }
+            });
+        }
+    });
     output
 }
 
 /// The importance-weighted log loss of `predictions` on `data`, summed over its rows.
 #[must_use]
 pub fn log_loss(predictions: &[f64], data: &Packed) -> f64 {
-    let terms: Vec<f64> = data
-        .labels
-        .iter()
-        .enumerate()
-        .map(|(row, label)| -data.importance[row] * predictions[row * ACTIONS + usize::from(*label)].max(LOG_LOSS_PROBABILITY_FLOOR).ln())
-        .collect();
-    ks_lang::py_sum(terms.iter().copied())
+    ks_lang::py_sum(
+        data.labels
+            .iter()
+            .enumerate()
+            .map(|(row, label)| -data.importance[row] * predictions[row * ACTIONS + usize::from(*label)].max(LOG_LOSS_PROBABILITY_FLOOR).ln()),
+    )
 }
 
 /// Stream frame-presence mass with constant summation state per feature: each frame contributes its sample weight once,
@@ -138,5 +171,35 @@ impl FeatureMass {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_predict_matches_scalar_probabilities_bit_for_bit() {
+        let rows = PARALLEL_PREDICT_MIN_ROWS + 37;
+        let weights = [0.25, -0.5, 0.75, 0.1, -0.3, 0.8, -0.2, 0.4];
+        let mut data = Packed { offsets: Vec::with_capacity(rows + 1), indices: Vec::with_capacity(rows * 2), values: Vec::with_capacity(rows * 2), labels: Vec::with_capacity(rows), importance: Vec::with_capacity(rows) };
+        data.offsets.push(0);
+        for row in 0..rows {
+            let v0 = ((row % 11).to::<f64>()) * 0.1;
+            let v1 = ((row % 7).to::<f64>()) * -0.15;
+            data.indices.extend_from_slice(&[0, 1]);
+            data.values.extend_from_slice(&[v0, v1]);
+            data.offsets.push(data.indices.len().to::<u64>());
+            data.labels.push((row % ACTIONS).to::<u8>());
+            data.importance.push(1.0);
+        }
+        let parallel = predict(&data, &weights);
+        let mut expected = [0.0; ACTIONS];
+        for (row, actual) in parallel.as_chunks::<ACTIONS>().0.iter().enumerate() {
+            probabilities(&data, row, &weights, &mut expected);
+            assert_eq!(actual, &expected, "row {row}");
+        }
+        assert!(log_loss(&parallel, &data).is_finite());
     }
 }
