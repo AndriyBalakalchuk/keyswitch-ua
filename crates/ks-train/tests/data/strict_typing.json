@@ -45,7 +45,7 @@
    "expect_roots": 4,
    "files": {
     "src/context_action_features.rs": {
-     "literal_compares": 18
+     "literal_compares": 17
     },
     "src/context_model.rs": {
      "value_tokens": 7
@@ -64,7 +64,6 @@
      "expect_roots": 1
     },
     "src/prefix_model.rs": {
-     "string_key_index": 1,
      "value_tokens": 7
     },
     "src/prefix_schema.rs": {
@@ -90,8 +89,8 @@
      "value_tokens": 67
     }
    },
-   "literal_compares": 29,
-   "string_key_index": 135,
+   "literal_compares": 28,
+   "string_key_index": 134,
    "value_tokens": 236
   },
   "ks-engine": {
@@ -205,7 +204,7 @@
     "src/ortho_model.rs": {
      "literal_compares": 5,
      "string_key_index": 2,
-     "value_tokens": 59
+     "value_tokens": 54
     },
     "src/resources.rs": {
      "literal_compares": 1
@@ -230,7 +229,7 @@
    },
    "literal_compares": 15,
    "string_key_index": 164,
-   "value_tokens": 279
+   "value_tokens": 274
   },
   "ks-linux": {
    "expect_roots": 6,

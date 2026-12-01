@@ -19,11 +19,30 @@ use std::sync::Arc;
 
 /// Sentinel count slot for word counts above `u16::MAX - 1`.
 const COUNT_APART_SENTINEL: u16 = u16::MAX;
+/// Number of weight rows per block offset in [`WeightValues`].
+const WEIGHT_ROW_BLOCK: usize = 8;
+/// Minimum signed 24-bit integer stored in 3 bytes inside [`WeightValues`].
+const I24_MIN: i32 = -(1 << 23);
+/// Maximum signed 24-bit integer stored in 3 bytes inside [`WeightValues`].
+const I24_MAX: i32 = (1 << 23) - 1;
+/// Encoded byte widths for the four 2-bit weight codes (`0`, `i16`, `i24`, `i32`).
+const WEIGHT_CODE_BYTES: [u8; 4] = [0, 2, 3, 4];
 
-/// Sorted front-coded index of unique names.
+/// Payload byte count (excluding the 1-byte tag itself) for a 4-weight row tag.
+#[inline]
+fn row_payload_bytes(tag: u8) -> usize {
+    let t = usize::from(tag);
+    usize::from(WEIGHT_CODE_BYTES[t & 3])
+        + usize::from(WEIGHT_CODE_BYTES[(t >> 2) & 3])
+        + usize::from(WEIGHT_CODE_BYTES[(t >> 4) & 3])
+        + usize::from(WEIGHT_CODE_BYTES[(t >> 6) & 3])
+}
+
+/// Sorted front-coded index of unique names, optionally accelerated by an O(1) hash-to-block hint table.
 #[derive(Default)]
 pub struct NameIndex {
     words: CompactWords,
+    hints: Option<Vec<u16>>,
 }
 
 impl NameIndex {
@@ -41,7 +60,10 @@ impl NameIndex {
     /// The entry of a name, if the table holds it.
     #[must_use]
     pub fn find(&self, name: &str) -> Option<usize> {
-        self.words.find(name)
+        match &self.hints {
+            Some(hints) => self.words.find_with_hints(name, hints),
+            None => self.words.find(name),
+        }
     }
 
     /// Whether any name in the table starts with `prefix`.
@@ -68,22 +90,25 @@ impl NameIndex {
     }
 }
 
-/// The values of the entries of a file put in the order of an index: `places[i]` is the entry of the file the `i`-th
-/// name of the index came from, and `width` values belong to each entry.
-fn in_index_order<T: Copy>(values: &[T], places: &[u32], width: usize) -> Vec<T> {
-    places.iter().flat_map(|&place| values[place.to::<usize>() * width..(place.to::<usize>() + 1) * width].iter().copied()).collect()
-}
-
 /// Names in the order of the file, as they are read.
-#[derive(Default)]
 struct Names {
     arena: String,
     ends: Vec<u32>,
+    strictly_sorted: bool,
+}
+
+impl Default for Names {
+    fn default() -> Self {
+        Names { arena: String::new(), ends: Vec::new(), strictly_sorted: true }
+    }
 }
 
 impl Names {
     /// The files these tables come from are limited to far below 4 GiB, so the end of a name fits.
     fn push(&mut self, name: &str) {
+        if self.strictly_sorted && !self.ends.is_empty() && self.name(self.ends.len() - 1) >= name {
+            self.strictly_sorted = false;
+        }
         self.arena.push_str(name);
         self.ends.push(self.arena.len().to::<u32>());
     }
@@ -97,17 +122,15 @@ impl Names {
         self.arena.get(start..self.ends[entry].to::<usize>()).unwrap_or_default()
     }
 
-    fn is_strictly_sorted(&self) -> bool {
-        (1..self.len()).all(|entry| self.name(entry - 1) < self.name(entry))
-    }
-
     /// Build a sorted front-coded [`NameIndex`]. When the file's keys are already strictly sorted (true for
     /// `context_policy_v1.json` and `prefix_policy_v1.json`), returns `None` for the permutation so values need not be
     /// reordered or copied. A name given twice keeps its last value, as `dict` does.
-    fn index(self) -> (NameIndex, Option<Vec<u32>>) {
-        if self.is_strictly_sorted() {
+    fn index(self, with_hints: bool) -> (NameIndex, Option<Vec<u32>>) {
+        if self.strictly_sorted {
             let words = CompactWords::from_sorted((0..self.len()).map(|entry| self.name(entry)));
-            return (NameIndex { words }, None);
+            drop(self);
+            let hints = if with_hints { words.build_block_hints() } else { None };
+            return (NameIndex { words, hints }, None);
         }
         let mut order: Vec<u32> = (0..self.len().to::<u32>()).collect();
         order.sort_unstable_by(|&a, &b| self.name(a.to::<usize>()).cmp(self.name(b.to::<usize>())).then(a.cmp(&b)));
@@ -121,7 +144,8 @@ impl Names {
         drop(order);
         let words = CompactWords::from_sorted(kept.iter().map(|&entry| self.name(entry.to::<usize>())));
         drop(self);
-        (NameIndex { words }, Some(kept))
+        let hints = if with_hints { words.build_block_hints() } else { None };
+        (NameIndex { words, hints }, Some(kept))
     }
 }
 
@@ -135,19 +159,27 @@ struct CompactCounts {
 }
 
 impl CompactCounts {
-    fn from_counts(counts: &[u32]) -> Self {
-        let mut slots = Vec::with_capacity(counts.len());
-        let mut apart = Vec::new();
-        for (index, &count) in counts.iter().enumerate() {
-            if count < u32::from(COUNT_APART_SENTINEL) {
-                slots.push(count.to::<u16>());
-            } else {
-                slots.push(COUNT_APART_SENTINEL);
-                apart.push((index.to::<u32>(), count));
-            }
+    fn push(&mut self, count: u32) {
+        if count < u32::from(COUNT_APART_SENTINEL) {
+            self.slots.push(count.to::<u16>());
+        } else {
+            self.apart.push((self.slots.len().to::<u32>(), count));
+            self.slots.push(COUNT_APART_SENTINEL);
         }
-        apart.shrink_to_fit();
-        CompactCounts { slots, apart }
+    }
+
+    fn reorder(&self, places: &[u32]) -> Self {
+        let mut out = CompactCounts { slots: Vec::with_capacity(places.len()), apart: Vec::new() };
+        for &place in places {
+            out.push(self.get(place.to::<usize>()).to::<u32>());
+        }
+        out.apart.shrink_to_fit();
+        out
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.slots.shrink_to_fit();
+        self.apart.shrink_to_fit();
     }
 
     fn get(&self, entry: usize) -> u64 {
@@ -222,7 +254,7 @@ impl CountTable {
 /// What a count table reader found wrong with a count.
 struct CountsBuilder {
     names: Names,
-    counts: Vec<u32>,
+    counts: CompactCounts,
     valid: bool,
 }
 
@@ -307,7 +339,7 @@ impl<'de> Deserialize<'de> for Counts {
                 formatter.write_str("an object of counts")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Counts, A::Error> {
-                let mut builder = CountsBuilder { names: Names::default(), counts: Vec::new(), valid: true };
+                let mut builder = CountsBuilder { names: Names::default(), counts: CompactCounts::default(), valid: true };
                 while map.next_key_seed(NameSeed(&mut builder.names))?.is_some() {
                     match map.next_value::<Count>()? {
                         Count::Good(count) => builder.counts.push(count),
@@ -317,12 +349,12 @@ impl<'de> Deserialize<'de> for Counts {
                         }
                     }
                 }
-                let (index, places) = builder.names.index();
-                let ordered = match places {
-                    Some(places) => in_index_order(&builder.counts, &places, 1),
+                let (index, places) = builder.names.index(false);
+                let mut counts = match places {
+                    Some(places) => builder.counts.reorder(&places),
                     None => builder.counts,
                 };
-                let counts = CompactCounts::from_counts(&ordered);
+                counts.shrink_to_fit();
                 Ok(Counts(Some((CountTable { index, counts }, builder.valid))))
             }
             fn visit_unit<E: de::Error>(self) -> Result<Counts, E> {
@@ -471,50 +503,121 @@ pub struct WeightSpec {
     pub table_error: &'static str,
 }
 
-/// The weights of a table in the order of the index, as whole numbers of steps (`WEIGHT_STEPS_PER_UNIT`): the trainer
-/// writes every weight rounded to nine decimals, and the count of steps divided back is then the very float the text
-/// parsed to. A weight that is no such count is kept apart as it parsed. A weight answers the float of the file, bit
-/// for bit, in half the memory: four bytes instead of eight.
+/// The weights of a table in the order of the index, stored row-by-row as whole numbers of steps
+/// (`WEIGHT_STEPS_PER_UNIT`) using a 1-byte tag (2 bits per action: `00` = `+0.0`, `01` = `i16`, `10` = `i24`,
+/// `11` = `i32` / sentinel) with a block offset every [`WEIGHT_ROW_BLOCK`] rows. Every weight answers the exact float
+/// parsed from the file, bit for bit.
 #[derive(Default)]
 struct WeightValues {
-    steps: Vec<i32>,
-    /// The weights kept apart, `(position, weight)` by position.
+    row_blocks: Vec<u32>,
+    data: Vec<u8>,
+    /// The weights kept apart, `(position, weight)` by flat position (`ACTION_COUNT * entry + action`).
     apart: Vec<(u32, f64)>,
+    rows: usize,
 }
 
 impl WeightValues {
-    fn new(values: &[f64]) -> WeightValues {
-        let mut apart = Vec::new();
-        let steps = values
-            .iter()
-            .enumerate()
-            .map(|(position, &value)| {
-                if value.to_bits() == (-0.0_f64).to_bits() {
-                    return WEIGHT_STEPS_NEGATIVE_ZERO;
-                }
-                let scaled = (value * WEIGHT_STEPS_PER_UNIT).round();
-                let fits = scaled > f64::from(WEIGHT_STEPS_KEPT_APART) && scaled <= f64::from(i32::MAX);
-                if fits && (scaled / WEIGHT_STEPS_PER_UNIT).to_bits() == value.to_bits() {
-                    scaled.to::<i32>()
-                } else {
-                    apart.push((position.to::<u32>(), value));
-                    WEIGHT_STEPS_KEPT_APART
-                }
-            })
-            .collect();
-        apart.shrink_to_fit();
-        WeightValues { steps, apart }
+    fn quantize(value: f64, position: usize, apart: &mut Vec<(u32, f64)>) -> i32 {
+        if value.to_bits() == (-0.0_f64).to_bits() {
+            return WEIGHT_STEPS_NEGATIVE_ZERO;
+        }
+        let scaled = (value * WEIGHT_STEPS_PER_UNIT).round();
+        let fits = scaled > f64::from(WEIGHT_STEPS_KEPT_APART) && scaled <= f64::from(i32::MAX);
+        if fits && (scaled / WEIGHT_STEPS_PER_UNIT).to_bits() == value.to_bits() {
+            scaled.to::<i32>()
+        } else {
+            apart.push((position.to::<u32>(), value));
+            WEIGHT_STEPS_KEPT_APART
+        }
     }
 
-    fn get(&self, position: usize) -> f64 {
-        match self.steps[position] {
-            WEIGHT_STEPS_NEGATIVE_ZERO => -0.0,
-            WEIGHT_STEPS_KEPT_APART => {
-                let at = self.apart.partition_point(|entry| entry.0.to::<usize>() < position);
-                self.apart[at].1
-            }
-            steps => f64::from(steps) / WEIGHT_STEPS_PER_UNIT,
+    fn push_row(&mut self, row: [f64; ACTION_COUNT]) {
+        let entry = self.rows;
+        if entry.is_multiple_of(WEIGHT_ROW_BLOCK) {
+            self.row_blocks.push(self.data.len().to::<u32>());
         }
+        let tag_at = self.data.len();
+        self.data.push(0);
+        let mut tag = 0_u8;
+        for (action, value) in row.into_iter().enumerate() {
+            let code = if value.to_bits() == 0 {
+                0_u8
+            } else {
+                let step = Self::quantize(value, ACTION_COUNT * entry + action, &mut self.apart);
+                if let Ok(small) = i16::try_from(step) {
+                    self.data.extend_from_slice(&small.to_le_bytes());
+                    1_u8
+                } else if (I24_MIN..=I24_MAX).contains(&step) {
+                    let bytes = step.to_le_bytes();
+                    self.data.extend_from_slice(&bytes[..3]);
+                    2_u8
+                } else {
+                    self.data.extend_from_slice(&step.to_le_bytes());
+                    3_u8
+                }
+            };
+            tag |= code << (action * 2);
+        }
+        self.data[tag_at] = tag;
+        self.rows += 1;
+    }
+
+    fn reorder(&self, places: &[u32]) -> Self {
+        let mut out = WeightValues::default();
+        for &place in places {
+            out.push_row(self.get_row(place.to::<usize>()));
+        }
+        out.shrink_to_fit();
+        out
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.row_blocks.shrink_to_fit();
+        self.data.shrink_to_fit();
+        self.apart.shrink_to_fit();
+    }
+
+    fn get_row(&self, entry: usize) -> [f64; ACTION_COUNT] {
+        let block = entry / WEIGHT_ROW_BLOCK;
+        let offset = entry % WEIGHT_ROW_BLOCK;
+        let mut at = self.row_blocks[block].to::<usize>();
+        for _ in 0..offset {
+            let tag = self.data[at];
+            at += 1 + row_payload_bytes(tag);
+        }
+        let tag = self.data[at];
+        at += 1;
+        let mut out = [0.0_f64; ACTION_COUNT];
+        for (action, slot) in out.iter_mut().enumerate() {
+            let code = (tag >> (action * 2)) & 0b11;
+            *slot = match code {
+                0 => continue,
+                1 => {
+                    let step = i16::from_le_bytes([self.data[at], self.data[at + 1]]);
+                    at += 2;
+                    f64::from(step) / WEIGHT_STEPS_PER_UNIT
+                }
+                2 => {
+                    let step = i32::from_le_bytes([0, self.data[at], self.data[at + 1], self.data[at + 2]]) >> 8;
+                    at += 3;
+                    f64::from(step) / WEIGHT_STEPS_PER_UNIT
+                }
+                _ => {
+                    let step = i32::from_le_bytes([self.data[at], self.data[at + 1], self.data[at + 2], self.data[at + 3]]);
+                    at += 4;
+                    match step {
+                        WEIGHT_STEPS_NEGATIVE_ZERO => -0.0,
+                        WEIGHT_STEPS_KEPT_APART => {
+                            let position = ACTION_COUNT * entry + action;
+                            let found = self.apart.partition_point(|item| item.0.to::<usize>() < position);
+                            self.apart[found].1
+                        }
+                        steps => f64::from(steps) / WEIGHT_STEPS_PER_UNIT,
+                    }
+                }
+            };
+        }
+        out
     }
 }
 
@@ -539,7 +642,7 @@ impl WeightTable {
     /// `weights.get(name)`.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<[f64; ACTION_COUNT]> {
-        self.index.find(name).map(|entry| std::array::from_fn(|action| self.values.get(ACTION_COUNT * entry + action)))
+        self.index.find(name).map(|entry| self.values.get_row(entry))
     }
 
     #[must_use]
@@ -567,17 +670,18 @@ impl WeightTable {
     /// A table from given entries (the constructor tests use).
     pub fn from_entries<'a>(entries: impl IntoIterator<Item = (&'a str, [f64; ACTION_COUNT])>) -> Self {
         let mut names = Names::default();
-        let mut values = Vec::new();
+        let mut values = WeightValues::default();
         for (name, weights) in entries {
             names.push(name);
-            values.extend(weights);
+            values.push_row(weights);
         }
-        let (index, places) = names.index();
-        let ordered = match places {
-            Some(places) => in_index_order(&values, &places, ACTION_COUNT),
+        let (index, places) = names.index(true);
+        let mut values = match places {
+            Some(places) => values.reorder(&places),
             None => values,
         };
-        WeightTable { index: Arc::new(index), values: Arc::new(WeightValues::new(&ordered)) }
+        values.shrink_to_fit();
+        WeightTable { index: Arc::new(index), values: Arc::new(values) }
     }
 }
 
@@ -711,12 +815,16 @@ impl<'de> DeserializeSeed<'de> for WeightsSeed<'_> {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let spec = self.0;
                 let mut names = Names::default();
-                let mut values: Vec<f64> = Vec::new();
+                let mut values = WeightValues::default();
                 let mut integers: Vec<u8> = Vec::new();
                 let mut refusal: Option<&'static str> = None;
+                let mut hasher = Sha256::new();
+                let mut text = String::with_capacity(1 << 16);
+                text.push('{');
                 while map.next_key_seed(NameSeed(&mut names))?.is_some() {
                     let item = map.next_value::<Entry>()?;
-                    let name = names.name(names.len() - 1);
+                    let entry = names.len() - 1;
+                    let name = names.name(entry);
                     if refusal.is_none() {
                         let bad_name = (spec.name_required && name.is_empty()) || ks_text::pystr::len(name) > spec.max_name_characters;
                         if bad_name || item.items != Some(ACTION_COUNT) {
@@ -728,23 +836,35 @@ impl<'de> DeserializeSeed<'de> for WeightsSeed<'_> {
                         }
                     }
                     let mut mask = 0_u8;
+                    let mut row = [0.0_f64; ACTION_COUNT];
                     for (position, weight) in item.weights.iter().enumerate() {
-                        values.push(weight.value);
+                        row[position] = weight.value;
                         if weight.integer {
                             mask |= 1 << position;
                         }
                     }
+                    if names.strictly_sorted {
+                        push_checksum_entry(&mut hasher, &mut text, entry, name, &row, mask);
+                    }
+                    values.push_row(row);
                     integers.push(mask);
                 }
-                let (index, places) = names.index();
-                let (values, integers) = match places {
-                    Some(places) => (in_index_order(&values, &places, ACTION_COUNT), in_index_order(&integers, &places, 1)),
-                    None => (values, integers),
+                let strictly_sorted = names.strictly_sorted;
+                let (index, places) = names.index(true);
+                let (mut values, digest) = if strictly_sorted {
+                    drop(integers);
+                    (values, finish_checksum(hasher, text))
+                } else {
+                    let places = places.expect("unsorted input produces a permutation");
+                    let reordered_values = values.reorder(&places);
+                    drop(values);
+                    let reordered_integers: Vec<u8> = places.iter().map(|&place| integers[place.to::<usize>()]).collect();
+                    drop(integers);
+                    let digest = checksum(&index, &reordered_values, &reordered_integers);
+                    (reordered_values, digest)
                 };
-                let digest = checksum(&index, &values, &integers);
-                drop(integers);
-                let table = WeightTable { index: Arc::new(index), values: Arc::new(WeightValues::new(&values)) };
-                drop(values);
+                values.shrink_to_fit();
+                let table = WeightTable { index: Arc::new(index), values: Arc::new(values) };
                 let entries = table.len();
                 Ok(Some(Weights { table, digest, refusal, entries }))
             }
@@ -787,39 +907,48 @@ fn push_json_key(out: &mut String, name: &str) {
     }
 }
 
+/// Append one sorted weight entry to the streaming SHA-256 buffer, flushing whenever the buffer grows past 32 KiB.
+fn push_checksum_entry(hasher: &mut Sha256, text: &mut String, entry: usize, name: &str, row: &[f64; ACTION_COUNT], integer_mask: u8) {
+    use std::fmt::Write as _;
+    if entry > 0 {
+        text.push(',');
+    }
+    push_json_key(text, name);
+    text.push_str(":[");
+    for (action, &value) in row.iter().enumerate() {
+        if action > 0 {
+            text.push(',');
+        }
+        if integer_mask & (1 << action) != 0 {
+            write!(text, "{}", value.to::<i64>()).expect("a String takes any text");
+        } else {
+            ks_text::push_float_repr(text, value);
+        }
+    }
+    text.push(']');
+    if text.len() > 1 << 15 {
+        hasher.update(text.as_bytes());
+        text.clear();
+    }
+}
+
+fn finish_checksum(mut hasher: Sha256, mut text: String) -> String {
+    text.push('}');
+    hasher.update(text.as_bytes());
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// The checksum of the weights as the artifacts state it: the JSON text of the object with sorted keys, no spaces and
 /// no escaping of non-ASCII letters. `index` is already strictly sorted, so no sort pass is needed.
-fn checksum(index: &NameIndex, values: &[f64], integers: &[u8]) -> String {
-    use std::fmt::Write as _;
+fn checksum(index: &NameIndex, values: &WeightValues, integers: &[u8]) -> String {
     let mut hasher = Sha256::new();
     let mut text = String::with_capacity(1 << 16);
     text.push('{');
     index.for_each(|entry, name| {
-        if entry > 0 {
-            text.push(',');
-        }
-        push_json_key(&mut text, name);
-        text.push_str(":[");
-        for action in 0..ACTION_COUNT {
-            if action > 0 {
-                text.push(',');
-            }
-            let value = values[ACTION_COUNT * entry + action];
-            if integers[entry] & (1 << action) != 0 {
-                write!(text, "{}", value.to::<i64>()).expect("a String takes any text");
-            } else {
-                ks_text::push_float_repr(&mut text, value);
-            }
-        }
-        text.push(']');
-        if text.len() > 1 << 15 {
-            hasher.update(text.as_bytes());
-            text.clear();
-        }
+        let row = values.get_row(entry);
+        push_checksum_entry(&mut hasher, &mut text, entry, name, &row, integers[entry]);
     });
-    text.push('}');
-    hasher.update(text.as_bytes());
-    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+    finish_checksum(hasher, text)
 }
 
 /// An artifact: the members the loaders read, and the weights.
@@ -911,7 +1040,7 @@ mod tests {
 
     #[test]
     fn term_tables_accept_only_their_shape() {
-        let good = file("good", r#"{"cyrillic": {"да": 2, "дом": 70000, "дома": 5}, "latin": {"the": 3, "the": 4}}"#);
+        let good = file("good", r#"{"cyrillic": {"да": 2, "дом": 70000, "дома": 5, "кошка": 1}, "latin": {"the": 3, "the": 4}}"#);
         let tables = load_term_frequency(&good, &["cyrillic", "latin"], 1000).unwrap();
         let latin = tables.alphabet("latin");
         assert_eq!((latin.count("the"), latin.contains("the"), latin.len(), latin.is_empty()), (4, true, 1, false));
@@ -977,36 +1106,62 @@ mod tests {
 
     #[test]
     fn a_weight_answers_the_float_it_was_given_bit_for_bit() {
-        // Nine decimals, as the trainer writes them; a negative zero; one beyond the range of the steps; one with more
-        // decimals than a step; the extremes of the steps.
-        let given = [0.968_489_788, -1.5e-8, -0.0, 0.0, 10.561_457_417, 1e-10, 2.147_483_647, -2.147_483_646, -2.147_483_647, 0.1 + 0.2];
-        let values = WeightValues::new(&given);
-        assert_eq!(values.apart.len(), 4);
-        for (position, value) in given.iter().enumerate() {
-            assert_eq!(values.get(position).to_bits(), value.to_bits(), "weight {position}");
+        // Zero, i16 steps, i24 steps, i32 steps, negative zero, out-of-range, non-step floats, and >16 rows so block
+        // skipping and multiple row_blocks are exercised.
+        let rows: [[f64; ACTION_COUNT]; 18] = [
+            [0.0, 1.5e-8, -1.5e-8, 0.005_123_456],
+            [-0.005_123_456, 0.968_489_788, -0.0, 10.561_457_417],
+            [1e-10, 2.147_483_647, -2.147_483_646, -2.147_483_647],
+            [0.1 + 0.2, 0.0, -0.000_032_768, 0.000_032_767],
+            [0.008_388_607, -0.008_388_608, 0.008_388_608, -0.008_388_609],
+            [0.0; ACTION_COUNT],
+            [1e-9, -1e-9, 2e-9, -2e-9],
+            [0.1, -0.1, 0.2, -0.2],
+            [1.0, -1.0, 0.5, -0.5],
+            [0.001, 0.002, 0.003, 0.004],
+            [0.0, 0.0, 0.0, 1.234_567_89],
+            [-1.234_567_89, 0.0, 0.0, 0.0],
+            [0.0, -0.0, 0.0, -0.0],
+            [1e-5, -1e-5, 1e-4, -1e-4],
+            [0.000_000_001, 0.000_000_002, 0.000_000_003, 0.000_000_004],
+            [2.0, -2.0, 0.000_1, -0.000_1],
+            [0.0, 0.000_02, -0.004, 1.5],
+            [-0.0, 1e-11, 0.0, 0.000_01],
+        ];
+        let mut values = WeightValues::default();
+        for row in rows {
+            values.push_row(row);
+        }
+        assert_eq!(values.apart.len(), 5);
+        for (entry, expected) in rows.iter().enumerate() {
+            let got = values.get_row(entry);
+            for action in 0..ACTION_COUNT {
+                assert_eq!(got[action].to_bits(), expected[action].to_bits(), "row {entry} action {action}");
+            }
         }
     }
 
     #[test]
     fn the_checksum_is_that_of_the_sorted_compact_json() {
         // json.dumps({"b": [0, 0.5, 1e-05, -2.0], "a": [1, 1, 1, 1]}, sort_keys=True, separators=(",", ":"))
-        let mut names = Names::default();
-        for name in ["b", "a"] {
-            names.push(name);
-        }
-        let (index, places) = names.index();
-        let places = places.expect("unsorted input produces a permutation");
-        let values = in_index_order(&[0.0, 0.5, 1e-5, -2.0, 1.0, 1.0, 1.0, 1.0], &places, ACTION_COUNT);
-        let digest = checksum(&index, &values, &in_index_order(&[0b0001, 0b1111], &places, 1));
+        let spec = WeightSpec { max_entries: 10, max_name_characters: 10, name_required: false, max_magnitude: None, entry_error: "e", weight_error: "w", table_error: "t" };
         let text = r#"{"a":[1,1,1,1],"b":[0,0.5,1e-05,-2.0]}"#;
         let wanted: String = Sha256::digest(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(digest, wanted);
+        // Both unsorted (reordered + checksum) and sorted (streaming checksum) paths must match bit for bit.
+        let unsorted_path = file("unsorted", r#"{"weights": {"b": [0, 0.5, 1e-05, -2.0], "a": [1, 1, 1, 1]}}"#);
+        let unsorted = load_artifact(&unsorted_path, 10_000, "big", &spec).unwrap().0.unwrap().weights.unwrap();
+        assert_eq!(unsorted.digest, wanted);
+        let sorted_path = file("sorted", r#"{"weights": {"a": [1, 1, 1, 1], "b": [0, 0.5, 1e-05, -2.0]}}"#);
+        let sorted = load_artifact(&sorted_path, 10_000, "big", &spec).unwrap().0.unwrap().weights.unwrap();
+        assert_eq!(sorted.digest, wanted);
         // Escaped feature keys (control char, quote, backslash) + WeightTable::names iterator.
         for key in ["k\x01", "k\"", "k\\"] {
             let mut escaped = Names::default();
             escaped.push(key);
-            let (esc_idx, _) = escaped.index();
-            let esc_digest = checksum(&esc_idx, &[1.0, 0.0, 0.0, 0.0], &[0b1111]);
+            let (esc_idx, _) = escaped.index(false);
+            let mut esc_vals = WeightValues::default();
+            esc_vals.push_row([1.0, 0.0, 0.0, 0.0]);
+            let esc_digest = checksum(&esc_idx, &esc_vals, &[0b1111]);
             let esc_text = format!("{{{}:[1,0,0,0]}}", ks_text::pyjson::json_string(key, false));
             let esc_wanted: String = Sha256::digest(esc_text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
             assert_eq!(esc_digest, esc_wanted);

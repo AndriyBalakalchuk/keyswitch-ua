@@ -6,7 +6,7 @@ use crate::constants::{
     WORD_QUOTES,
 };
 use crate::context_action_features::{
-    alnum_question, cyrletter_question, digit_dot_question, letter_question, resume_question, variable_question, FeatureError,
+    alnum_question, cyrletter_question, digit_dot_question, letter_question, resume_question, unknown_question, variable_question, FeatureError,
 };
 use crate::context_model::{one_typo_from_word, term_bucket, AfterOrigin, BeforeOrigin, ContextAction, ContextEvidence, ContextModel, ContextPrediction, TermTables};
 use crate::input_context::{Clock, FieldContext, FieldReader, InputContext};
@@ -373,6 +373,13 @@ pub fn evidence_for_decision(
     baseline: &DetectionDecision, alternative: &str, target_group: i64, detector: &LanguageDetector, field: &FieldContext, trigger: &str,
     options: &EvidenceOptions<'_>, shared: Option<&IdentifierLexicon>,
 ) -> Result<ContextEvidence, DetectorError> {
+    evidence_for_decision_with_typos(baseline, alternative, target_group, detector, field, trigger, options, shared, |_| true)
+}
+
+fn evidence_for_decision_with_typos(
+    baseline: &DetectionDecision, alternative: &str, target_group: i64, detector: &LanguageDetector, field: &FieldContext, trigger: &str,
+    options: &EvidenceOptions<'_>, shared: Option<&IdentifierLexicon>, need_typos: impl FnOnce(bool) -> bool,
+) -> Result<ContextEvidence, DetectorError> {
     let source = detector.model_for(baseline.source_group)?.score(&baseline.original);
     let target = detector.model_for(target_group)?.score(alternative);
     let lexicon = options.identifiers.or(shared);
@@ -403,8 +410,10 @@ pub fn evidence_for_decision(
     evidence.source_identifier = source_identifier;
     evidence.target_identifier = target_identifier;
     evidence.source_near_identifier = source_near_identifier;
-    evidence.source_typo = typo_of(&baseline.original, detector, baseline.source_group)?;
-    evidence.target_typo = typo_of(alternative, detector, target_group)?;
+    if need_typos(evidence.source_known) {
+        evidence.source_typo = typo_of(&baseline.original, detector, baseline.source_group)?;
+        evidence.target_typo = typo_of(alternative, detector, target_group)?;
+    }
     evidence.source_opening = opens_sentences(&baseline.original, baseline.source_group);
     evidence.target_opening = opens_sentences(alternative, target_group);
     evidence.inside = options.inside;
@@ -622,7 +631,25 @@ impl ContextPolicy {
             inside: options.inside,
             before_origin: options.before_origin,
         };
-        let evidence = evidence_for_decision(&baseline, alternative, target_group, detector, &field, trigger, &evidence_options, self.shared_identifiers())?;
+        // `source_typo`/`target_typo` are only read by the unknown-token head (or a custom replay `answer` hook); skip
+        // hundreds of edit-distance lexicon probes on every ordinary word whose head does not read them.
+        let evidence = evidence_for_decision_with_typos(
+            &baseline,
+            alternative,
+            target_group,
+            detector,
+            &field,
+            trigger,
+            &evidence_options,
+            self.shared_identifiers(),
+            |source_known| {
+                model.answer.is_some()
+                    || (model.feature_version == ACTION_MODEL
+                        && options.after_origin != AfterOrigin::KeptNextWord
+                        && !source_known
+                        && unknown_question(&baseline.original, &field.before, &model.tables))
+            },
+        )?;
         let source = evidence.source_score.clone().expect("evidence_for_decision scores both readings");
         let target = evidence.target_score.clone().expect("evidence_for_decision scores both readings");
         let mut prediction = model.predict(&evidence);

@@ -15,8 +15,9 @@ use crate::constants::{
 };
 use ks_lang::early_switch::{PrefixEvidence, PrefixLexicon};
 use crate::context_model::{first_greatest, ContextAction, ContextPrediction, ACTIONS};
+use crate::feature_arena::{with_arena, FeatureArena, StackStr};
 use crate::flat_table::load_artifact;
-use crate::prefix_model::{actions_match, features_with_evidence, finish_load, weight_spec, PrefixInput, PrefixModel, PrefixSide, ARTIFACT_FILE, PREFIX_FEATURE_VERSION};
+use crate::prefix_model::{actions_match, fill_features_with_evidence, finish_load, weight_spec, PrefixInput, PrefixModel, PrefixSide, ARTIFACT_FILE, PREFIX_FEATURE_VERSION};
 use crate::prefix_terms::{PrefixTerms, TermEvidence};
 use ks_lang::LoadError;
 use ks_lang::ortho_model::{BOS, Channel, OrthoModel};
@@ -57,57 +58,76 @@ pub fn features_with_ortho(item: &PrefixInput, sides: [&PrefixSide<'_>; 2], feat
 
 /// The features of any schema, with what schemas three and four read; each refuses without its readers.
 pub fn features_with_readers(item: &PrefixInput, sides: [&PrefixSide<'_>; 2], feature_version: i64, readers: PrefixReaders<'_>) -> Result<indexmap::IndexMap<String, f64>, LoadError> {
-    features_with_readers_and_evidence(item, sides, feature_version, readers, [None, None])
+    with_arena(|arena| {
+        fill_features_with_readers_and_evidence(item, sides, feature_version, readers, [None, None], arena)?;
+        Ok(arena.to_index_map())
+    })
 }
 
-fn features_with_readers_and_evidence(
-    item: &PrefixInput, sides: [&PrefixSide<'_>; 2], feature_version: i64, readers: PrefixReaders<'_>, evidence: [Option<PrefixEvidence>; 2],
-) -> Result<indexmap::IndexMap<String, f64>, LoadError> {
+/// Emit `{side}:prefix_char:{group}:{order}:{gram}` features for `^` + `casefold(nfc(text[:PREFIX_MAX_CHARACTERS]))`.
+fn add_prefix_char_ngrams(out: &mut FeatureArena, side: &str, text: &str, group: i64) {
+    use std::fmt::Write as _;
+    let sliced = pystr::slice(text, None, Some(PREFIX_MAX_CHARACTERS.to::<i64>()));
+    let normalized = ks_text::normalize::nfc_cow(sliced);
+    let folded = pystr::casefold_cow(&normalized);
+    // `PREFIX_MAX_CHARACTERS == 12`; even worst-case 3-char casefold expansions stay well under 40 chars.
+    let mut offsets = [0usize; PREFIX_MAX_CHARACTERS * 4 + 1];
+    let mut char_len = 0usize;
+    for (byte_pos, _) in folded.char_indices() {
+        offsets[char_len] = byte_pos;
+        char_len += 1;
+    }
+    offsets[char_len] = folded.len();
+    let mut prefix = StackStr::<32>::new();
+    for order in 1..=MAX_PREFIX_CHARACTER_NGRAM_ORDER {
+        if order - 1 > char_len {
+            break;
+        }
+        prefix.clear();
+        let _ = write!(&mut prefix, "{side}:prefix_char:{group}:{order}:^");
+        let head = folded.get(..offsets[order - 1]).unwrap_or_default();
+        out.add_capped_parts(prefix.as_str(), head, 1.0, PREFIX_CHARACTER_FEATURE_WEIGHT_CAP);
+        prefix.pop_ascii();
+        for start in 0..(char_len + 1).saturating_sub(order) {
+            let gram = folded.get(offsets[start]..offsets[start + order]).unwrap_or_default();
+            out.add_capped_parts(prefix.as_str(), gram, 1.0, PREFIX_CHARACTER_FEATURE_WEIGHT_CAP);
+        }
+    }
+}
+
+fn fill_features_with_readers_and_evidence(
+    item: &PrefixInput, sides: [&PrefixSide<'_>; 2], feature_version: i64, readers: PrefixReaders<'_>, evidence: [Option<PrefixEvidence>; 2], out: &mut FeatureArena,
+) -> Result<(), LoadError> {
     if feature_version == ORTHO_PREFIX_FEATURE_VERSION.to::<i64>() || feature_version == TERMS_PREFIX_FEATURE_VERSION.to::<i64>() {
         let ortho = readers.ortho.ok_or_else(|| LoadError::value("prefix schemas three and four need the orthotactic model"))?;
         if feature_version == ORTHO_PREFIX_FEATURE_VERSION.to::<i64>() {
-            return Ok(schema_three_inner(item, sides, ortho, evidence).0);
+            schema_three_inner(item, sides, ortho, evidence, out);
+            return Ok(());
         }
         let terms = readers.terms.ok_or_else(|| LoadError::value("prefix schema four needs the term lists"))?;
-        return Ok(schema_four(item, sides, ortho, [readers.typed_terms.unwrap_or(terms), terms], evidence));
+        schema_four(item, sides, ortho, [readers.typed_terms.unwrap_or(terms), terms], evidence, out);
+        return Ok(());
     }
     if feature_version != 1 && feature_version != CURRENT_PREFIX_FEATURE_VERSION.to::<i64>() {
         return Err(LoadError::value("unsupported prefix features"));
     }
-    let mut result = features_with_evidence(item, sides, evidence);
+    fill_features_with_evidence(item, sides, evidence, out);
     if feature_version == 1 {
-        return Ok(result);
+        return Ok(());
     }
-    use std::fmt::Write as _;
-    result.reserve(80);
-    let mut key = String::with_capacity(32);
     for (side, text, group) in [("source", &item.original, item.source_group), ("target", &item.alternative, 1 - item.source_group)] {
-        let normalized = ks_text::normalize::nfc(pystr::slice(text, None, Some(PREFIX_MAX_CHARACTERS.to::<i64>())));
-        let observed: Vec<char> = std::iter::once('^').chain(pystr::casefold(&normalized).chars()).collect();
-        for order in 1..=MAX_PREFIX_CHARACTER_NGRAM_ORDER {
-            key.clear();
-            let _ = write!(&mut key, "{side}:prefix_char:{group}:{order}:");
-            let prefix_len = key.len();
-            for start in 0..(observed.len() + 1).saturating_sub(order) {
-                key.truncate(prefix_len);
-                key.extend(&observed[start..start + order]);
-                if let Some(found) = result.get_mut(&key) {
-                    let total = *found + 1.0;
-                    *found = if PREFIX_CHARACTER_FEATURE_WEIGHT_CAP < total { PREFIX_CHARACTER_FEATURE_WEIGHT_CAP } else { total };
-                } else {
-                    result.insert(key.clone(), 1.0);
-                }
-            }
-        }
+        add_prefix_char_ngrams(out, side, text, group);
     }
-    Ok(result)
+    Ok(())
 }
 
 /// log P(key | the keys before it) of every key, a word's start before them and no end after them: a prefix is not
 /// evidence that the word has finished. `Channel::score` walks the same backoff chain with an end marker.
 #[must_use]
 pub fn prefix_conditionals(channel: &Channel, keys: &str) -> Vec<f64> {
-    let mut padded: Vec<char> = vec![BOS; channel.order.saturating_sub(1)];
+    let bos_count = channel.order.saturating_sub(1);
+    let mut padded: Vec<char> = Vec::with_capacity(bos_count + keys.len());
+    padded.resize(bos_count, BOS);
     padded.extend(keys.chars());
     padded
         .windows(channel.order)
@@ -139,38 +159,30 @@ fn bounded(value: f64, bound: f64) -> f64 {
 /// how much better the other layout's language explains the keys than the typed one's, summed, per key and at the
 /// worst key of each reading, by length.
 fn schema_three_inner(
-    item: &PrefixInput, sides: [&PrefixSide<'_>; 2], ortho: &OrthoModel, evidence: [Option<PrefixEvidence>; 2],
-) -> (indexmap::IndexMap<String, f64>, Vec<f64>, Vec<f64>) {
-    let mut result = features_with_evidence(item, sides, evidence);
-    result.retain(|name, _| !name.starts_with("app:") && !name.starts_with("before:word:"));
-    let normalized = ks_text::normalize::nfc(pystr::slice(&item.original, None, Some(PREFIX_MAX_CHARACTERS.to::<i64>())));
-    let observed: Vec<char> = std::iter::once('^').chain(pystr::casefold(&normalized).chars()).collect();
-    for order in 1..=MAX_PREFIX_CHARACTER_NGRAM_ORDER {
-        for start in 0..(observed.len() + 1).saturating_sub(order) {
-            let gram: String = observed[start..start + order].iter().collect();
-            let name = format!("source:prefix_char:{}:{order}:{gram}", item.source_group);
-            let total = result.get(&name).copied().unwrap_or(0.0) + 1.0;
-            result.insert(name, total.min(PREFIX_CHARACTER_FEATURE_WEIGHT_CAP));
-        }
-    }
+    item: &PrefixInput, sides: [&PrefixSide<'_>; 2], ortho: &OrthoModel, evidence: [Option<PrefixEvidence>; 2], out: &mut FeatureArena,
+) -> (Vec<f64>, Vec<f64>) {
+    fill_features_with_evidence(item, sides, evidence, out);
+    out.retain(|name, _| !name.starts_with("app:") && !name.starts_with("before:word:"));
+    add_prefix_char_ngrams(out, "source", &item.original, item.source_group);
     // The channels read keys of the US layout: the typed text itself, or its reading there.
-    let keys = pystr::casefold(&ks_text::normalize::nfc(if item.source_group == 0 { &item.original } else { &item.alternative }));
+    let raw_keys = ks_text::normalize::nfc_cow(if item.source_group == 0 { &item.original } else { &item.alternative });
+    let keys = pystr::casefold_cow(&raw_keys);
     let (typed, other) = if item.source_group == 0 { (&ortho.channels.en, &ortho.channels.ru) } else { (&ortho.channels.ru, &ortho.channels.en) };
     let (typed, other) = (prefix_conditionals(typed, &keys), prefix_conditionals(other, &keys));
     let count = typed.len();
     if count == 0 {
-        return (result, typed, other);
+        return (typed, other);
     }
     let bucket = PREFIX_ORTHO_LENGTH_BUCKETS.iter().rev().find(|bound| count >= **bound).copied().unwrap_or(PREFIX_ORTHO_LENGTH_BUCKETS[0]);
     let difference = ks_lang::pysum::py_sum(other.iter().copied()) - ks_lang::pysum::py_sum(typed.iter().copied());
     let worst = |values: &[f64]| values.iter().copied().fold(f64::INFINITY, f64::min);
     let step = (difference / PREFIX_ORTHO_STEP_NATS).floor().clamp(-PREFIX_ORTHO_MAX_STEPS.to::<f64>(), PREFIX_ORTHO_MAX_STEPS.to::<f64>());
-    result.insert(format!("ortho:sum:{bucket}"), bounded(difference, PREFIX_ORTHO_SUM_BOUND_NATS));
-    result.insert(format!("ortho:mean:{bucket}"), bounded(difference / count.to::<f64>(), PREFIX_ORTHO_MEAN_BOUND_NATS));
-    result.insert(format!("ortho:step:{bucket}:{}", step.to::<i64>()), 1.0);
-    result.insert("ortho:worst_typed".to_owned(), bounded(worst(&typed), PREFIX_ORTHO_WORST_BOUND_NATS));
-    result.insert("ortho:worst_other".to_owned(), bounded(worst(&other), PREFIX_ORTHO_WORST_BOUND_NATS));
-    (result, typed, other)
+    out.insert_fmt(format_args!("ortho:sum:{bucket}"), bounded(difference, PREFIX_ORTHO_SUM_BOUND_NATS));
+    out.insert_fmt(format_args!("ortho:mean:{bucket}"), bounded(difference / count.to::<f64>(), PREFIX_ORTHO_MEAN_BOUND_NATS));
+    out.insert_fmt(format_args!("ortho:step:{bucket}:{}", step.to::<i64>()), 1.0);
+    out.insert("ortho:worst_typed", bounded(worst(&typed), PREFIX_ORTHO_WORST_BOUND_NATS));
+    out.insert("ortho:worst_other", bounded(worst(&other), PREFIX_ORTHO_WORST_BOUND_NATS));
+    (typed, other)
 }
 
 /// The step of a mean log-probability per key, counted down from zero and bounded.
@@ -180,19 +192,19 @@ fn absolute_step(mean: f64, step: f64, maximum: i64) -> i64 {
 
 /// What the term lists say of a reading, as features under a name: the term it is and the terms it begins, each list
 /// apart, a count as its logarithm.
-fn term_features(result: &mut indexmap::IndexMap<String, f64>, name: &str, kind: &str, evidence: Option<TermEvidence>) {
+fn term_features(out: &mut FeatureArena, name: &str, kind: &str, evidence: Option<TermEvidence>) {
     let Some(evidence) = evidence else {
         return;
     };
-    result.insert(format!("term:{name}:{kind}"), 1.0);
+    out.insert_fmt(format_args!("term:{name}:{kind}"), 1.0);
     if evidence.count > 0 {
-        result.insert(format!("term:{name}:{kind}:count"), (evidence.count.to::<f64>().ln_1p() / PREFIX_TERM_COUNT_LOG_DIVISOR).min(1.0));
+        out.insert_fmt(format_args!("term:{name}:{kind}:count"), (evidence.count.to::<f64>().ln_1p() / PREFIX_TERM_COUNT_LOG_DIVISOR).min(1.0));
     }
     if evidence.identifier {
-        result.insert(format!("term:{name}:{kind}:identifier"), 1.0);
+        out.insert_fmt(format_args!("term:{name}:{kind}:identifier"), 1.0);
     }
     if evidence.protected {
-        result.insert(format!("term:{name}:{kind}:protected"), 1.0);
+        out.insert_fmt(format_args!("term:{name}:{kind}:protected"), 1.0);
     }
 }
 
@@ -203,30 +215,30 @@ fn term_features(result: &mut indexmap::IndexMap<String, f64>, name: &str, kind:
 /// way. And the longest whole word or term the typed keys start with, with what follows it: `verify|csrf`, `git|rfgrep`.
 /// `terms` are the lists of the reading as typed (its head and tail as well) and of the other reading.
 fn schema_four(
-    item: &PrefixInput, sides: [&PrefixSide<'_>; 2], ortho: &OrthoModel, terms: [&PrefixTerms; 2], evidence: [Option<PrefixEvidence>; 2],
-) -> indexmap::IndexMap<String, f64> {
-    let (mut result, typed, other) = schema_three_inner(item, sides, ortho, evidence);
+    item: &PrefixInput, sides: [&PrefixSide<'_>; 2], ortho: &OrthoModel, terms: [&PrefixTerms; 2], evidence: [Option<PrefixEvidence>; 2], out: &mut FeatureArena,
+) {
+    let (typed, other) = schema_three_inner(item, sides, ortho, evidence, out);
     let other_group = 1 - item.source_group;
     let [typed_terms, other_terms] = terms;
     for (name, text, group, lists) in [("typed", &item.original, item.source_group, typed_terms), ("other", &item.alternative, other_group, other_terms)] {
         let found = lists.lookup(text, group);
-        term_features(&mut result, name, "exact", found.exact);
-        term_features(&mut result, name, "begins", found.begins);
+        term_features(out, name, "exact", found.exact);
+        term_features(out, name, "begins", found.begins);
     }
     if !typed.is_empty() {
         let count = typed.len();
         let bucket = PREFIX_ORTHO_LENGTH_BUCKETS.iter().rev().find(|bound| count >= **bound).copied().unwrap_or(PREFIX_ORTHO_LENGTH_BUCKETS[0]);
         let mean = |values: &[f64]| ks_lang::pysum::py_sum(values.iter().copied()) / count.to::<f64>();
         let (typed_mean, other_mean) = (mean(&typed), mean(&other));
-        result.insert("ortho:typed_mean".to_owned(), bounded(typed_mean, PREFIX_ORTHO_MEAN_BOUND_NATS));
-        result.insert("ortho:other_mean".to_owned(), bounded(other_mean, PREFIX_ORTHO_MEAN_BOUND_NATS));
-        result.insert(format!("ortho:typed_step:{bucket}:{}", absolute_step(typed_mean, PREFIX_ORTHO_ABSOLUTE_STEP_NATS, PREFIX_ORTHO_ABSOLUTE_MAX_STEPS)), 1.0);
-        result.insert(format!("ortho:other_step:{bucket}:{}", absolute_step(other_mean, PREFIX_ORTHO_ABSOLUTE_STEP_NATS, PREFIX_ORTHO_ABSOLUTE_MAX_STEPS)), 1.0);
+        out.insert("ortho:typed_mean", bounded(typed_mean, PREFIX_ORTHO_MEAN_BOUND_NATS));
+        out.insert("ortho:other_mean", bounded(other_mean, PREFIX_ORTHO_MEAN_BOUND_NATS));
+        out.insert_fmt(format_args!("ortho:typed_step:{bucket}:{}", absolute_step(typed_mean, PREFIX_ORTHO_ABSOLUTE_STEP_NATS, PREFIX_ORTHO_ABSOLUTE_MAX_STEPS)), 1.0);
+        out.insert_fmt(format_args!("ortho:other_step:{bucket}:{}", absolute_step(other_mean, PREFIX_ORTHO_ABSOLUTE_STEP_NATS, PREFIX_ORTHO_ABSOLUTE_MAX_STEPS)), 1.0);
         let both = |mean: f64| absolute_step(mean, PREFIX_ORTHO_BOTH_STEP_NATS, PREFIX_ORTHO_BOTH_MAX_STEPS);
-        result.insert(format!("ortho:both:{}:{}", both(typed_mean), both(other_mean)), 1.0);
+        out.insert_fmt(format_args!("ortho:both:{}:{}", both(typed_mean), both(other_mean)), 1.0);
     }
     // The longest whole word of the typed layout's lexicon, or term, the typed keys begin with, shorter than the keys.
-    let typed_text = pystr::casefold(&item.original);
+    let typed_text = pystr::casefold_cow(&item.original);
     let offsets: Vec<usize> = typed_text.char_indices().map(|(offset, _)| offset).collect();
     let char_count = offsets.len();
     let side = sides[usize::from(item.source_group == 1)];
@@ -240,17 +252,16 @@ fn schema_four(
     });
     if let Some((kind, length)) = head {
         let tail = typed_text.get(offsets[length]..).unwrap_or_default();
-        result.insert(format!("head:{kind}:{}", length.min(PREFIX_HEAD_MAX_LENGTH_BUCKET)), 1.0);
-        result.insert(format!("head:tail:{}", (char_count - length).min(PREFIX_TAIL_MAX_LENGTH_BUCKET)), 1.0);
+        out.insert_fmt(format_args!("head:{kind}:{}", length.min(PREFIX_HEAD_MAX_LENGTH_BUCKET)), 1.0);
+        out.insert_fmt(format_args!("head:tail:{}", (char_count - length).min(PREFIX_TAIL_MAX_LENGTH_BUCKET)), 1.0);
         if side.index.completions(tail).completions > 0 {
-            result.insert("head:tail_continues".to_owned(), 1.0);
+            out.insert("head:tail_continues", 1.0);
         }
         let found = typed_terms.lookup(tail, item.source_group);
         if found.exact.is_some() || found.begins.is_some() {
-            result.insert("head:tail_term".to_owned(), 1.0);
+            out.insert("head:tail_term", 1.0);
         }
     }
-    result
 }
 
 /// A prefix model that carries the feature schema its weights were fitted on.
@@ -290,7 +301,10 @@ impl VersionedPrefixModel {
     pub fn predict_with_evidence(
         &self, item: &PrefixInput, sides: [&PrefixSide<'_>; 2], readers: PrefixReaders<'_>, evidence: [Option<PrefixEvidence>; 2],
     ) -> Result<ContextPrediction, LoadError> {
-        let mut prediction = self.model.predict_features(&features_with_readers_and_evidence(item, sides, self.feature_version, readers, evidence)?);
+        let mut prediction = with_arena(|arena| {
+            fill_features_with_readers_and_evidence(item, sides, self.feature_version, readers, evidence, arena)?;
+            Ok(self.model.predict_arena(arena))
+        })?;
         if self.thresholds.is_some() && ACTIONS[first_greatest(&prediction.probabilities)] == ContextAction::Convert {
             prediction.action = if prediction.probability >= self.threshold_for(item.source_group) { ContextAction::Convert } else { ContextAction::Wait };
         }

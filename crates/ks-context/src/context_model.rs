@@ -19,7 +19,7 @@ use crate::constants::{
     MAX_CONTEXT_TERM_FREQUENCY_BYTES, MAX_CONTEXT_WEIGHT_MAGNITUDE, MAX_DOUBLE_CAPITALS_FREQUENCY_BYTES, MIN_CONTEXT_CONVERSION_THRESHOLD, RESUME_FEATURE_PREFIX,
     SHORT_FEATURE_PREFIX, UPPER_FEATURE_PREFIX, VARIABLE_FEATURE_PREFIX,
 };
-use crate::context_action_features::{extract_action_features, FeatureMap};
+use crate::context_action_features::{extract_action_features_with, FeatureMap};
 use crate::flat_table::{load_artifact, load_term_frequency, CountTable, CountTables, WeightSpec, WeightTable, ACTION_COUNT};
 use ks_lang::tables::{WordList, WordTable};
 use ks_lang::{py_sum, LanguageModel, LoadError, WordScore};
@@ -245,10 +245,18 @@ pub fn one_typo_from_word(text: &str, model: &LanguageModel) -> bool {
     let count = bounds.len();
     bounds.push((word.len(), '\0'));
     let mut candidate = String::with_capacity(word.len() + 4);
+    let words = model.frequencies.words();
+    let mut insert_limit = bounds.len();
     for index in 0..count {
         let (start, current) = bounds[index];
         let next = bounds[index + 1].0;
         let head = word.get(..start).unwrap_or_default();
+        // Every deletion, transposition, substitution, and insertion at or past `index` starts with `head`; if no
+        // lexicon word starts with `head`, none of them can match.
+        if index > 0 && !words.has_prefix(head) {
+            insert_limit = index;
+            break;
+        }
         let tail = word.get(next..).unwrap_or_default();
         candidate.clear();
         candidate.push_str(head);
@@ -280,8 +288,11 @@ pub fn one_typo_from_word(text: &str, model: &LanguageModel) -> bool {
             }
         }
     }
-    for &(split, _) in &bounds {
+    for &(split, _) in &bounds[..insert_limit] {
         let head = word.get(..split).unwrap_or_default();
+        if split == word.len() && !words.has_prefix(head) {
+            break;
+        }
         let tail = word.get(split..).unwrap_or_default();
         for letter in letters.chars() {
             candidate.clear();
@@ -574,7 +585,7 @@ const BUCKET_NAMES: [&str; 6] = ["0", "1", "2", "3", "4", "5"];
 
 /// The bucket of how often a plain word occurs in the text one table counts; `na` for anything else.
 pub fn term_bucket(text: &str, alphabet: &str, tables: &TermTables) -> &'static str {
-    let core = pystr::casefold(pystr::strip_chars(text, TERM_EDGE_SIGNS));
+    let core = pystr::casefold_cow(pystr::strip_chars(text, TERM_EDGE_SIGNS));
     if core.is_empty() || !pystr::isalpha(&core) {
         return "na";
     }
@@ -585,13 +596,15 @@ pub fn term_bucket(text: &str, alphabet: &str, tables: &TermTables) -> &'static 
 #[must_use]
 pub fn softmax(scores: &[f64]) -> [f64; ACTION_COUNT] {
     let maximum = ks_text::max_first(scores.iter().copied()).expect("four scores");
-    let values: Vec<f64> = scores.iter().map(|&value| (value - maximum).exp()).collect();
-    let total = py_sum(values.iter().copied());
-    let mut result = [0.0; ACTION_COUNT];
-    for (slot, value) in result.iter_mut().zip(&values) {
-        *slot = value / total;
+    let mut values = [0.0_f64; ACTION_COUNT];
+    for (slot, &value) in values.iter_mut().zip(scores) {
+        *slot = (value - maximum).exp();
     }
-    result
+    let total = py_sum(values.iter().copied());
+    for slot in &mut values {
+        *slot /= total;
+    }
+    values
 }
 
 /// The index of the first greatest probability: `max(range(4), key=probabilities.__getitem__)`.
@@ -821,44 +834,46 @@ impl ContextModel {
         if self.feature_version == BASELINE_FEATURE_VERSION {
             return self.predict_baseline(item);
         }
-        let Ok(features) = extract_action_features(item, &self.tables) else {
+        let text_field = ACTION_FEATURE_CHARACTER_TEXT_FIELD_INDEX;
+        let Ok((scores, supported)) = extract_action_features_with(item, &self.tables, |features| {
+            let mut scores = [0.0_f64; ACTION_COUNT];
+            let mut signs_only = false;
+            let mut saw_lettered = [false; 2];
+            let mut has_weight = [false; 2];
+            for (name, value) in features.iter() {
+                if name.starts_with(DIGIT_DOT_FEATURE_PREFIX) {
+                    signs_only = true;
+                }
+                let found = self.weights.get(name);
+                if let Some(weights) = found {
+                    for (index, &weight) in weights.iter().enumerate() {
+                        scores[index] += weight * value;
+                    }
+                }
+                let bare = name.strip_prefix(LETTER_FEATURE_PREFIX).unwrap_or(name);
+                let bare = bare.strip_prefix(KEPT_FEATURE_PREFIX).unwrap_or(bare);
+                let side = if bare.starts_with("source:char:") {
+                    Some(0usize)
+                } else if bare.starts_with("target:char:") {
+                    Some(1usize)
+                } else {
+                    None
+                };
+                if let Some(side) = side
+                    && (!saw_lettered[side] || !has_weight[side])
+                    && bare.splitn(text_field + 1, ':').nth(text_field).is_some_and(|gram| gram.chars().any(ucd::isalpha))
+                {
+                    saw_lettered[side] = true;
+                    if found.is_some() {
+                        has_weight[side] = true;
+                    }
+                }
+            }
+            let supported = (0..2).all(|side| has_weight[side] || (signs_only && !saw_lettered[side]));
+            (scores, supported)
+        }) else {
             return self.unsupported();
         };
-        let text_field = ACTION_FEATURE_CHARACTER_TEXT_FIELD_INDEX;
-        let mut scores = [0.0_f64; ACTION_COUNT];
-        let mut signs_only = false;
-        let mut saw_lettered = [false; 2];
-        let mut has_weight = [false; 2];
-        for (name, &value) in &features {
-            if name.starts_with(DIGIT_DOT_FEATURE_PREFIX) {
-                signs_only = true;
-            }
-            let found = self.weights.get(name);
-            if let Some(weights) = found {
-                for (index, &weight) in weights.iter().enumerate() {
-                    scores[index] += weight * value;
-                }
-            }
-            let bare = name.strip_prefix(LETTER_FEATURE_PREFIX).unwrap_or(name);
-            let bare = bare.strip_prefix(KEPT_FEATURE_PREFIX).unwrap_or(bare);
-            let side = if bare.starts_with("source:char:") {
-                Some(0usize)
-            } else if bare.starts_with("target:char:") {
-                Some(1usize)
-            } else {
-                None
-            };
-            if let Some(side) = side
-                && (!saw_lettered[side] || !has_weight[side])
-                && bare.splitn(text_field + 1, ':').nth(text_field).is_some_and(|gram| gram.chars().any(ucd::isalpha))
-            {
-                saw_lettered[side] = true;
-                if found.is_some() {
-                    has_weight[side] = true;
-                }
-            }
-        }
-        let supported = (0..2).all(|side| has_weight[side] || (signs_only && !saw_lettered[side]));
         self.finish_prediction(&scores, supported)
     }
 
@@ -941,5 +956,24 @@ mod tests {
         assert!(!v3.supports_features(&f_dd));
         let (missing, _) = ContextModel::try_load(Path::new("/nonexistent-ks-context-models"));
         assert!(missing.is_none());
+        // Direct `predict()` covering `DIGIT_DOT_FEATURE_PREFIX` (`signs_only`) path in arena loop.
+        let mut dd_ev = ContextEvidence::new("2ю", "2.", 1, FieldContext::new("app", "1"));
+        dd_ev.trigger = "space".to_owned();
+        let _ = v3.predict(&dd_ev);
+        // `one_typo_from_word` covering deletion, transposition, substitution, insertion, prefix-prune, and guards.
+        let freqs = WordTable::from_pairs([("abcdefg", 100), ("planet", 100), ("world", 100)]);
+        let lm = LanguageModel::new("en_US", freqs, "test", WordTable::default(), LanguageModel::disabled_speller());
+        assert!(one_typo_from_word("planetz", &lm)); // deletion
+        assert!(one_typo_from_word("palnet", &lm)); // transposition
+        assert!(one_typo_from_word("plxnet", &lm)); // substitution
+        assert!(one_typo_from_word("plane", &lm)); // trailing insertion (at end, len >= 5)
+        assert!(one_typo_from_word("lanet", &lm)); // leading insertion (len >= 5)
+        assert!(!one_typo_from_word("plzzz", &lm)); // prefix-prune break in loop 1
+        assert!(!one_typo_from_word("abcdz", &lm)); // loop 2 trailing `split == word.len()` prune break
+        assert!(!one_typo_from_word("abcde", &lm)); // loop 2 trailing `split == word.len()` continues (prefix of abcdefg)
+        assert!(!one_typo_from_word("planet", &lm)); // already known
+        assert!(!one_typo_from_word("pla'n", &lm)); // non-alpha kept by normalize
+        assert!(!one_typo_from_word("Planet!", &lm)); // normalized differs from casefold
+        assert!(!one_typo_from_word("hi", &lm)); // below CONTEXT_TYPO_MIN_CHARACTERS
     }
 }

@@ -22,7 +22,7 @@
 
 use ks_cast::To as _;
 use crate::constants::{
-    KEYBOARD_ROW_LENGTHS, TYPO_ALPHABETS, TYPO_BLOCK_FORMS, TYPO_SHARED_MAX_BYTES, TYPO_CANDIDATE_MIN_COUNT, TYPO_COUNT_LOG_SCALE, TYPO_DELETION_LOG_PROBABILITY, TYPO_FORM_SEPARATOR,
+    KEYBOARD_ROW_LENGTHS, TYPO_ALPHABETS, TYPO_BLOCK_FORMS, TYPO_CANDIDATE_MIN_COUNT, TYPO_COUNT_LOG_SCALE, TYPO_DELETION_LOG_PROBABILITY, TYPO_FORM_SEPARATOR,
     TYPO_FREQUENCY_MAX_BYTES, TYPO_FREQUENCY_SCHEMA_VERSION, TYPO_INSERTION_LOG_PROBABILITY, TYPO_MIN_LETTERS, TYPO_OCCURRENCE_HASH_BYTES,
     TYPO_POSTERIOR_RATIO, TYPO_SECTIONS, TYPO_SUBSTITUTION_LOG_PROBABILITY, TYPO_TRANSPOSED_LETTERS, TYPO_TRANSPOSITION_LOG_PROBABILITY,
     TYPO_WRITTEN_MIN_COUNT, TYPO_WRITTEN_SECTIONS, VERSION_HASH_CHARACTERS,
@@ -194,6 +194,14 @@ pub fn keyboard_neighbours(keys: &str) -> Result<HashMap<char, String>, LoadErro
 /// the forms too rare to be stored: it may hold a form it was not given, never miss one it was.
 const INVALID_TYPO_CODE: u8 = u8::MAX;
 const TYPO_STACK_CAP: usize = 64;
+/// Trailing zero pad bytes on bit-packed buffers so `u64::from_le_bytes` never reads past the slice.
+const TYPO_BIT_PAD_BYTES: usize = 8;
+/// Bit width of head-form lengths in a block before spilling to an extension varint (`0..=30` inline, `31` escape).
+const TYPO_HEAD_LEN_BITS: u32 = 5;
+const TYPO_HEAD_LEN_ESCAPE: usize = (1 << TYPO_HEAD_LEN_BITS) - 1;
+/// Bit width of `(shared, suffix_len)` fields in non-head forms (`0..=14` inline, `15` escape).
+const TYPO_DELTA_BITS: u32 = 4;
+const TYPO_DELTA_ESCAPE: usize = (1 << TYPO_DELTA_BITS) - 1;
 
 enum CodeBuf {
     Stack([u8; TYPO_STACK_CAP], usize),
@@ -227,28 +235,219 @@ impl CodeBuf {
             CodeBuf::Heap(vec) => vec.push(byte),
         }
     }
+}
 
-    fn truncate(&mut self, new_len: usize) {
-        match self {
-            CodeBuf::Stack(_, len) => *len = (*len).min(new_len),
-            CodeBuf::Heap(vec) => vec.truncate(new_len),
+struct BitWriter {
+    data: Vec<u8>,
+    acc: u64,
+    bits: u32,
+}
+
+impl BitWriter {
+    fn new(capacity: usize) -> Self {
+        BitWriter { data: Vec::with_capacity(capacity), acc: 0, bits: 0 }
+    }
+
+    #[inline]
+    fn write(&mut self, value: u64, width: u32) {
+        self.acc |= value << self.bits;
+        self.bits += width;
+        while self.bits >= 8 {
+            self.data.push((self.acc & 0xFF).to::<u8>());
+            self.acc >>= 8;
+            self.bits -= 8;
         }
     }
 
-    fn extend_from_slice(&mut self, bytes: &[u8]) {
-        match self {
-            CodeBuf::Stack(buf, len) if *len + bytes.len() <= TYPO_STACK_CAP => {
-                buf[*len..*len + bytes.len()].copy_from_slice(bytes);
-                *len += bytes.len();
-            }
-            CodeBuf::Stack(buf, len) => {
-                let mut vec = Vec::with_capacity(*len + bytes.len() + 16);
-                vec.extend_from_slice(&buf[..*len]);
-                vec.extend_from_slice(bytes);
-                *self = CodeBuf::Heap(vec);
-            }
-            CodeBuf::Heap(vec) => vec.extend_from_slice(bytes),
+    #[inline]
+    fn write_len(&mut self, value: usize, inline_bits: u32, escape: usize) {
+        if value < escape {
+            self.write(value.to::<u64>(), inline_bits);
+            return;
         }
+        self.write(escape.to::<u64>(), inline_bits);
+        let mut rem = value - escape;
+        while rem >= 0x80 {
+            self.write(((rem & 0x7F) | 0x80).to::<u64>(), 8);
+            rem >>= 7;
+        }
+        self.write(rem.to::<u64>(), 8);
+    }
+
+    fn align_byte(&mut self) {
+        if self.bits > 0 {
+            self.data.push((self.acc & 0xFF).to::<u8>());
+            self.acc = 0;
+            self.bits = 0;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.align_byte();
+        self.data.resize(self.data.len() + TYPO_BIT_PAD_BYTES, 0);
+        self.data.shrink_to_fit();
+        self.data
+    }
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    #[inline]
+    fn at_byte(data: &'a [u8], byte_offset: usize) -> Self {
+        BitReader { data, bit_pos: byte_offset * 8 }
+    }
+
+    #[inline]
+    fn read(&mut self, width: u32) -> u64 {
+        let byte_pos = self.bit_pos >> 3;
+        let shift = self.bit_pos & 7;
+        let word = u64::from_le_bytes(self.data[byte_pos..byte_pos + 8].try_into().expect("bit buffer is padded"));
+        self.bit_pos += width.to::<usize>();
+        (word >> shift) & ((1_u64 << width) - 1)
+    }
+
+    #[inline]
+    fn read_len(&mut self, inline_bits: u32, escape: usize) -> usize {
+        let head = self.read(inline_bits).to::<usize>();
+        if head < escape {
+            return head;
+        }
+        let mut extra = 0usize;
+        let mut shift = 0u32;
+        loop {
+            let byte = self.read(8).to::<usize>();
+            extra |= (byte & 0x7F) << shift;
+            if byte < 0x80 {
+                return escape + extra;
+            }
+            shift += 7;
+        }
+    }
+
+    #[inline]
+    fn skip(&mut self, bits: usize) {
+        self.bit_pos += bits;
+    }
+}
+
+/// Bit-packed `u8` weights: `en_US` (`13..=129`) and `ru_RU` (`13..=111`) both fit in 7 bits per entry.
+struct PackedWeights {
+    len: usize,
+    min: u8,
+    bits: u8,
+    data: Vec<u8>,
+}
+
+impl PackedWeights {
+    fn pack(raw: &[u8]) -> Self {
+        if raw.is_empty() {
+            return PackedWeights { len: 0, min: 0, bits: 1, data: Vec::new() };
+        }
+        let (mut min_v, mut max_v) = (u8::MAX, 0_u8);
+        for &v in raw {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        let span = u32::from(max_v - min_v);
+        let bits = if span == 0 { 1_u8 } else { span.bit_width().to::<u8>() };
+        if bits < 8 {
+            let mut writer = BitWriter::new((raw.len() * usize::from(bits)).div_ceil(8) + TYPO_BIT_PAD_BYTES);
+            for &v in raw {
+                writer.write(u64::from(v - min_v), u32::from(bits));
+            }
+            PackedWeights { len: raw.len(), min: min_v, bits, data: writer.finish() }
+        } else {
+            PackedWeights { len: raw.len(), min: 0, bits: 8, data: raw.to_vec() }
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> i64 {
+        if self.bits == 8 {
+            return i64::from(self.data[index]);
+        }
+        let width = usize::from(self.bits);
+        let bit_pos = index * width;
+        let byte_pos = bit_pos >> 3;
+        let shift = bit_pos & 7;
+        let word = u64::from_le_bytes(self.data[byte_pos..byte_pos + 8].try_into().expect("weight buffer is padded"));
+        let mask = (1_u64 << width) - 1;
+        i64::from(self.min) + ((word >> shift) & mask).to::<i64>()
+    }
+}
+
+/// Streams zero-separated forms straight from a zlib stream into bit-packed front-coded blocks without allocating the
+/// full uncompressed forms buffer.
+struct PackedFormsBuilder {
+    code_bits: u32,
+    alpha_len: usize,
+    writer: BitWriter,
+    blocks: Vec<u32>,
+    previous: Vec<u8>,
+    current: Vec<u8>,
+    count: usize,
+}
+
+impl PackedFormsBuilder {
+    fn new(code_bits: u32, alpha_len: usize, expected_forms: usize) -> Self {
+        PackedFormsBuilder {
+            code_bits,
+            alpha_len,
+            writer: BitWriter::new((expected_forms * 3).max(64)),
+            blocks: Vec::with_capacity(expected_forms.div_ceil(TYPO_BLOCK_FORMS)),
+            previous: Vec::with_capacity(32),
+            current: Vec::with_capacity(32),
+            count: 0,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), LoadError> {
+        let separator = TYPO_FORM_SEPARATOR.to::<u8>();
+        for &byte in bytes {
+            if byte == separator {
+                self.finish_form();
+            } else {
+                if usize::from(byte) > self.alpha_len {
+                    return Err(LoadError::value("invalid typo frequency payload"));
+                }
+                self.current.push(byte);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_form(&mut self) {
+        if self.count.is_multiple_of(TYPO_BLOCK_FORMS) {
+            self.writer.align_byte();
+            self.blocks.push(self.writer.data.len().to::<u32>());
+            self.writer.write_len(self.current.len(), TYPO_HEAD_LEN_BITS, TYPO_HEAD_LEN_ESCAPE);
+            for &byte in &self.current {
+                self.writer.write(u64::from(byte - 1), self.code_bits);
+            }
+        } else {
+            let shared = self.previous.iter().zip(&self.current).take_while(|(a, b)| a == b).count();
+            let suffix = &self.current[shared..];
+            self.writer.write_len(shared, TYPO_DELTA_BITS, TYPO_DELTA_ESCAPE);
+            self.writer.write_len(suffix.len(), TYPO_DELTA_BITS, TYPO_DELTA_ESCAPE);
+            for &byte in suffix {
+                self.writer.write(u64::from(byte - 1), self.code_bits);
+            }
+        }
+        std::mem::swap(&mut self.previous, &mut self.current);
+        self.current.clear();
+        self.count += 1;
+    }
+
+    fn finish(mut self, expected_count: usize) -> Result<(Vec<u8>, Vec<u32>), LoadError> {
+        if !self.current.is_empty() || self.count != expected_count {
+            return Err(LoadError::value("invalid typo frequency payload"));
+        }
+        self.blocks.shrink_to_fit();
+        Ok((self.writer.finish(), self.blocks))
     }
 }
 
@@ -257,9 +456,10 @@ pub struct TypoLexicon {
     pub alphabet: String,
     /// Direct codepoint-to-byte table built from `alphabet`: every valid character of `TYPO_ALPHABETS` fits below 0x500.
     fast_lut: Vec<u8>,
+    code_bits: u32,
     forms: Vec<u8>,
     blocks: Vec<u32>,
-    weights: Vec<u8>,
+    weights: PackedWeights,
     seen: Vec<u8>,
     seen_bits: u64,
     seen_hashes: u64,
@@ -285,7 +485,7 @@ fn equals_int(value: Option<&Value>, wanted: i64) -> bool {
 impl TypoLexicon {
     #[must_use]
     pub fn size(&self) -> usize {
-        self.weights.len()
+        self.weights.len
     }
 
     /// The form as stored: one byte per letter, or None when a character cannot be coded.
@@ -305,36 +505,76 @@ impl TypoLexicon {
         Some(coded)
     }
 
+    /// Compare the head form stored at byte offset `at` against `coded`, exiting on the first differing letter.
+    fn compare_head(&self, at: usize, coded: &[u8]) -> std::cmp::Ordering {
+        let mut reader = BitReader::at_byte(&self.forms, at);
+        let len = reader.read_len(TYPO_HEAD_LEN_BITS, TYPO_HEAD_LEN_ESCAPE);
+        let common = len.min(coded.len());
+        for &wanted in &coded[..common] {
+            let stored = reader.read(self.code_bits).to::<u8>() + 1;
+            match stored.cmp(&wanted) {
+                std::cmp::Ordering::Equal => {}
+                other @ (std::cmp::Ordering::Less | std::cmp::Ordering::Greater) => return other,
+            }
+        }
+        len.cmp(&coded.len())
+    }
+
     fn weight_coded(&self, coded: &[u8]) -> Option<i64> {
-        // The last block whose first form is not above the form: the form is there if anywhere, the forms being sorted.
         let (mut low, mut high) = (0, self.blocks.len());
         while low < high {
             let middle = usize::midpoint(low, high);
-            if self.form_at(self.blocks[middle].to::<usize>()) <= coded {
-                low = middle + 1;
-            } else {
+            if self.compare_head(self.blocks[middle].to::<usize>(), coded) == std::cmp::Ordering::Greater {
                 high = middle;
+            } else {
+                low = middle + 1;
             }
         }
         let block = low.checked_sub(1)?;
-        let end = self.blocks.get(block + 1).map_or(self.forms.len(), |next| next.to::<usize>());
-        let (mut at, mut index) = (self.blocks[block].to::<usize>(), block * TYPO_BLOCK_FORMS);
-        let mut current = CodeBuf::new();
-        while at < end {
-            // The first form of the block is stored whole; each other after the count of bytes it keeps of the one before.
-            if index > block * TYPO_BLOCK_FORMS {
-                current.truncate(usize::from(self.forms[at]));
-                at += 1;
+        let base_index = block * TYPO_BLOCK_FORMS;
+        let block_count = TYPO_BLOCK_FORMS.min(self.weights.len - base_index);
+        let code_bits_usize = self.code_bits.to::<usize>();
+        let mut reader = BitReader::at_byte(&self.forms, self.blocks[block].to::<usize>());
+        let head_len = reader.read_len(TYPO_HEAD_LEN_BITS, TYPO_HEAD_LEN_ESCAPE);
+        let mut lcp = 0usize;
+        for step in 0..head_len {
+            let stored = reader.read(self.code_bits).to::<u8>() + 1;
+            // Binary search guarantees `head <= coded`, so `lcp == step < head_len` implies `lcp < coded.len()`.
+            if lcp == step && stored == coded[lcp] {
+                lcp += 1;
             }
-            let rest = self.form_at(at);
-            current.extend_from_slice(rest);
-            at += rest.len() + 1;
-            match current.as_slice().cmp(coded) {
-                std::cmp::Ordering::Equal => return Some(i64::from(self.weights[index])),
-                std::cmp::Ordering::Greater => return None,
-                std::cmp::Ordering::Less => {}
+        }
+        if lcp == head_len && lcp == coded.len() {
+            return Some(self.weights.get(base_index));
+        }
+        for offset in 1..block_count {
+            let shared = reader.read_len(TYPO_DELTA_BITS, TYPO_DELTA_ESCAPE);
+            let suffix_len = reader.read_len(TYPO_DELTA_BITS, TYPO_DELTA_ESCAPE);
+            match shared.cmp(&lcp) {
+                std::cmp::Ordering::Greater => reader.skip(suffix_len * code_bits_usize),
+                std::cmp::Ordering::Less => return None,
+                std::cmp::Ordering::Equal => {
+                    let mut matched = true;
+                    for step in 0..suffix_len {
+                        let stored = reader.read(self.code_bits).to::<u8>() + 1;
+                        if lcp == coded.len() {
+                            return None;
+                        }
+                        match stored.cmp(&coded[lcp]) {
+                            std::cmp::Ordering::Equal => lcp += 1,
+                            std::cmp::Ordering::Less => {
+                                reader.skip((suffix_len - 1 - step) * code_bits_usize);
+                                matched = false;
+                                break;
+                            }
+                            std::cmp::Ordering::Greater => return None,
+                        }
+                    }
+                    if matched && lcp == coded.len() {
+                        return Some(self.weights.get(base_index + offset));
+                    }
+                }
             }
-            index += 1;
         }
         None
     }
@@ -344,12 +584,6 @@ impl TypoLexicon {
     pub fn weight(&self, form: &str) -> Option<i64> {
         let coded = self.coded(form)?;
         self.weight_coded(coded.as_slice())
-    }
-
-    /// The stored form that begins at `at`, without its separator.
-    fn form_at(&self, at: usize) -> &[u8] {
-        let rest = &self.forms[at..];
-        &rest[..rest.iter().position(|&byte| usize::from(byte) == TYPO_FORM_SEPARATOR).unwrap_or(rest.len())]
     }
 
     /// Whether a lowercase form occurs in the list at all, written with `ё` or with `е`.
@@ -377,6 +611,8 @@ impl TypoLexicon {
 
     /// `TypoLexicon.load(path, locale)`.
     pub fn load(path: &Path, locale: &str) -> Result<TypoLexicon, LoadError> {
+        use miniz_oxide::inflate::stream::{inflate as stream_inflate, InflateState};
+        use miniz_oxide::{DataFormat, MZFlush, MZStatus};
         use std::io::Read;
         let file = std::fs::File::open(path).map_err(|error| LoadError::os(&error, path))?;
         let mut raw = Vec::new();
@@ -414,22 +650,41 @@ impl TypoLexicon {
             return Err(LoadError::value("invalid typo frequency sections"));
         }
         let ends: Vec<usize> = sizes.iter().scan(0, |total, &size| { *total += size.to::<usize>(); Some(*total) }).collect();
-        let inflate = |bytes: &[u8]| miniz_oxide::inflate::decompress_to_vec_zlib(bytes).map_err(|error| LoadError::value(format!("Error -3 while decompressing data: {error:?}")));
-        // Inflating grows its buffer by doubling, and the offsets were collected the same way: the two lists, which the
-        // corrector keeps for as long as the program runs, held up to twice their bytes. They are kept at their size.
-        let mut forms = inflate(&payload[..ends[0]])?;
-        forms.shrink_to_fit();
-        let mut weights = inflate(&payload[ends[0]..ends[1]])?;
-        weights.shrink_to_fit();
-        let filter_bits = payload[ends[1]..].to_vec();
-        let count = forms.iter().filter(|byte| usize::from(**byte) == TYPO_FORM_SEPARATOR).count();
-        if count != weights.len() || (!forms.is_empty() && usize::from(forms[forms.len() - 1]) != TYPO_FORM_SEPARATOR) || filter_bits.len().to::<i64>() * 8 < bits {
-            return Err(LoadError::value("invalid typo frequency payload"));
-        }
-        let (forms, blocks) = front_coded(&forms, count);
         let version_digest: String = Sha256::digest(&raw).iter().map(|byte| format!("{byte:02x}")).collect();
         let alphabet = header.get("alphabet").and_then(Value::as_str).unwrap_or_default().to_string();
         let letters: Vec<char> = alphabet.chars().collect();
+        let code_bits = (letters.len() - 1).bit_width();
+        let filter_bits = payload[ends[1]..].to_vec();
+        if filter_bits.len().to::<i64>() * 8 < bits {
+            return Err(LoadError::value("invalid typo frequency payload"));
+        }
+        let raw_weights = miniz_oxide::inflate::decompress_to_vec_zlib(&payload[ends[0]..ends[1]])
+            .map_err(|error| LoadError::value(format!("Error -3 while decompressing data: {error:?}")))?;
+        let weights = PackedWeights::pack(&raw_weights);
+        drop(raw_weights);
+        // Stream-inflate forms straight into bit-packed front-coded blocks so the full ~3 MiB uncompressed forms buffer
+        // is never allocated.
+        let mut builder = PackedFormsBuilder::new(code_bits, letters.len(), weights.len);
+        let compressed_forms = &payload[..ends[0]];
+        let mut state = InflateState::new_boxed(DataFormat::Zlib);
+        let mut out = vec![0_u8; 32 * 1024];
+        let mut offset = 0usize;
+        loop {
+            let result = stream_inflate(&mut state, &compressed_forms[offset..], &mut out, MZFlush::None);
+            offset += result.bytes_consumed;
+            if result.bytes_written > 0 {
+                builder.push_bytes(&out[..result.bytes_written])?;
+            }
+            match result.status {
+                Ok(MZStatus::Ok) => {}
+                Ok(MZStatus::StreamEnd) => break,
+                other => return Err(LoadError::value(format!("Error -3 while decompressing data: {other:?}"))),
+            }
+        }
+        drop(out);
+        drop(state);
+        drop(raw);
+        let (forms, blocks) = builder.finish(weights.len)?;
         let max_cp = letters.iter().map(|c| c.to::<usize>()).max().unwrap_or(0).max(255);
         let mut fast_lut = vec![INVALID_TYPO_CODE; max_cp + 1];
         for cp in 0..=letters.len().min(255) {
@@ -442,6 +697,7 @@ impl TypoLexicon {
             locale: locale.to_string(),
             fast_lut,
             alphabet,
+            code_bits,
             forms,
             blocks,
             weights,
@@ -451,29 +707,6 @@ impl TypoLexicon {
             version: format!("typo-frequency-{}", version_digest.get(..VERSION_HASH_CHARACTERS).unwrap_or_default()),
         })
     }
-}
-
-/// The `count` forms of `forms` (each ended by the separator) in the blocks `TypoLexicon` keeps, and where each block
-/// starts. A form keeps at most `TYPO_SHARED_MAX_BYTES` bytes of the one before, the count fitting one byte.
-fn front_coded(forms: &[u8], count: usize) -> (Vec<u8>, Vec<u32>) {
-    let mut packed: Vec<u8> = Vec::with_capacity(forms.len());
-    let mut blocks: Vec<u32> = Vec::with_capacity(count.div_ceil(TYPO_BLOCK_FORMS));
-    let mut previous: &[u8] = &[];
-    let separator = TYPO_FORM_SEPARATOR.to::<u8>();
-    for (index, form) in forms.split(|&byte| byte == separator).take(count).enumerate() {
-        if index.is_multiple_of(TYPO_BLOCK_FORMS) {
-            blocks.push(packed.len().to::<u32>());
-            packed.extend_from_slice(form);
-        } else {
-            let shared = previous.iter().zip(form).take_while(|(before, now)| before == now).count().min(TYPO_SHARED_MAX_BYTES);
-            packed.push(shared.to::<u8>());
-            packed.extend_from_slice(&form[shared..]);
-        }
-        packed.push(separator);
-        previous = form;
-    }
-    packed.shrink_to_fit();
-    (packed, blocks)
 }
 
 /// The filter positions of a form: two hashes from its SHA-256, combined (Kirsch and Mitzenmacher).
@@ -1003,20 +1236,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn code_buf_spills_to_heap_cleanly() {
+    fn code_buf_and_bit_packing_edges() {
         let mut buf = CodeBuf::new();
         for i in 0..=TYPO_STACK_CAP {
             buf.push((i % 200).to::<u8>());
         }
         buf.push(7);
         assert_eq!(buf.as_slice().len(), TYPO_STACK_CAP + 2);
-        buf.extend_from_slice(&[8, 9]);
-        assert_eq!(buf.as_slice().len(), TYPO_STACK_CAP + 4);
-        buf.truncate(TYPO_STACK_CAP + 1);
-        assert_eq!(buf.as_slice().len(), TYPO_STACK_CAP + 1);
-
-        let mut buf2 = CodeBuf::new();
-        buf2.extend_from_slice(&[1_u8; TYPO_STACK_CAP + 5]);
-        assert_eq!(buf2.as_slice().len(), TYPO_STACK_CAP + 5);
+        // PackedWeights 0-span, 7-bit, and full 8-bit paths + BitWriter/BitReader varint lengths.
+        let flat = PackedWeights::pack(&[5, 5, 5]);
+        assert_eq!((flat.get(0), flat.get(2)), (5, 5));
+        let full = PackedWeights::pack(&[0, 255]);
+        assert_eq!((full.get(0), full.get(1)), (0, 255));
+        let mut w = BitWriter::new(16);
+        w.write_len(200, TYPO_HEAD_LEN_BITS, TYPO_HEAD_LEN_ESCAPE);
+        w.write_len(300, TYPO_DELTA_BITS, TYPO_DELTA_ESCAPE);
+        let data = w.finish();
+        let mut r = BitReader::at_byte(&data, 0);
+        assert_eq!(r.read_len(TYPO_HEAD_LEN_BITS, TYPO_HEAD_LEN_ESCAPE), 200);
+        assert_eq!(r.read_len(TYPO_DELTA_BITS, TYPO_DELTA_ESCAPE), 300);
+        // Out-of-range alphabet code in PackedFormsBuilder::push_bytes.
+        let mut bad_builder = PackedFormsBuilder::new(4, 3, 1);
+        assert!(bad_builder.push_bytes(&[4]).is_err());
+        // Valid small TypoLexicon (block head "abc") queried with shorter prefix "ab" (`lcp < coded.len()` false),
+        // plus corrupted weights zlib, corrupted forms zlib, and truncated forms zlib streams in TypoLexicon::load.
+        let alpha = TYPO_ALPHABETS.iter().find(|e| e.0 == "en_US").unwrap().1;
+        let make_blob = |forms_z: &[u8], weights_z: &[u8]| {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(forms_z);
+            payload.extend_from_slice(weights_z);
+            payload.push(0);
+            let digest: String = Sha256::digest(&payload).iter().map(|b| format!("{b:02x}")).collect();
+            let header = serde_json::json!({
+                "schema_version": TYPO_FREQUENCY_SCHEMA_VERSION,
+                "locale": "en_US",
+                "alphabet": alpha,
+                "count_log_scale": TYPO_COUNT_LOG_SCALE,
+                "payload_sha256": digest,
+                "sections": { "forms": forms_z.len(), "weights": weights_z.len(), "seen": 1 },
+                "seen": { "bits": 8, "hashes": 1 },
+            });
+            let mut blob = header.to_string().into_bytes();
+            blob.push(b'\n');
+            blob.extend_from_slice(&payload);
+            blob
+        };
+        let good_z = miniz_oxide::deflate::compress_to_vec_zlib(&[1, 2, 3, 0, 1, 2, 3, 4, 0], 6);
+        let good_w = miniz_oxide::deflate::compress_to_vec_zlib(&[10_u8, 20], 6);
+        let path = std::env::temp_dir().join(format!("ks-typo-cov-{}.bin", std::process::id()));
+        std::fs::write(&path, make_blob(&good_z, &good_w)).unwrap();
+        let lex = TypoLexicon::load(&path, "en_US").unwrap();
+        assert_eq!(lex.weight("ab"), None);
+        assert_eq!(lex.weight("abc"), Some(10));
+        for (forms_z, weights_z) in [
+            (good_z.as_slice(), b"not-zlib".as_slice()),
+            (b"not-zlib".as_slice(), good_w.as_slice()),
+            (&good_z[..2], good_w.as_slice()),
+        ] {
+            std::fs::write(&path, make_blob(forms_z, weights_z)).unwrap();
+            assert!(TypoLexicon::load(&path, "en_US").is_err());
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

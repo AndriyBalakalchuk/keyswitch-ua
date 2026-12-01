@@ -13,6 +13,7 @@
 pub mod constants;
 pub mod context_action_features;
 pub mod context_model;
+mod feature_arena;
 pub mod flat_table;
 pub mod input_context;
 pub mod prefix_model;
