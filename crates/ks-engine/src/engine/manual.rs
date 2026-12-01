@@ -174,7 +174,7 @@ impl EngineCore {
         let Some(plan) = &self.pending else {
             return false;
         };
-        plan.mode == "boundary"
+        matches!(plan.mode, "boundary" | TYPO_PLAN_MODE | "case")
             && plan.automatic
             && plan.kept_tail == 0
             && plan.head.is_empty()

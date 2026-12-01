@@ -175,6 +175,14 @@ impl EngineCore {
             let around = Self::typed_in_field(&snapshot, original, &self.typed_ahead(&self.strokes));
             if around.is_none() && snapshot.input_buffer_only(original) && !snapshot.selection && snapshot.application == application {
                 // Not the text the prefix went into (FieldContext.input_buffer_only): the observed keys stand.
+                // Cache the observed field for the rest of this word so editors whose accessibility tree exposes
+                // only an input buffer do not pay repeated IPC reads on every subsequent letter.
+                self.early_field = self.strokes.first().map(|first| EarlyField {
+                    first: first.clone(),
+                    field: field.clone(),
+                    letters: pystr::len(original),
+                    full: false,
+                });
                 return (field, "");
             }
             let changed = snapshot.selection || snapshot.field_id.is_empty() || snapshot.application != application;

@@ -124,7 +124,7 @@
      "value_tokens": 36
     },
     "src/engine/manual.rs": {
-     "literal_compares": 7
+     "literal_compares": 6
     },
     "src/engine/mention.rs": {
      "literal_compares": 2
@@ -157,7 +157,7 @@
      "expect_roots": 1
     }
    },
-   "literal_compares": 93,
+   "literal_compares": 92,
    "string_key_index": 1,
    "value_tokens": 119
   },

@@ -571,6 +571,11 @@ fn a_space_after_a_pending_sign_only_if_it_is_just_a_space() {
     assert!(!core.space_follows_pending_sign(&space));
     core.pending = Some(Arc::new(base.clone()));
     assert!(core.space_follows_pending_sign(&space));
+    for allowed in ["typo", "case"] {
+        core.pending = Some(Arc::new(CorrectionPlan { mode: allowed, ..base.clone() }));
+        assert!(core.space_follows_pending_sign(&space), "{allowed}");
+    }
+    core.pending = Some(Arc::new(base.clone()));
     assert!(!core.space_follows_pending_sign(&KeyEvent { pressed: false, ..space.clone() }));
     assert!(!core.space_follows_pending_sign(&KeyEvent { state: CONTROL_MASK, ..space.clone() }));
     assert!(!core.space_follows_pending_sign(&KeyEvent { state: ALT_MASK, ..space.clone() }));
@@ -1587,5 +1592,144 @@ fn a_prefix_model_of_schema_four_reads_the_term_lists_built_once_and_each_direct
     let next = self::session(&mut bundle);
     assert!(Arc::ptr_eq(&terms, &next.core.prefix_terms().expect("the lists of the first engine")));
     bundle.give_back(next);
+    bundle.clean();
+}
+
+#[test]
+fn rollover_space_after_sign_preserves_pending_typo_and_case_corrections() {
+    let mut bundle = Bundle::load(None);
+    let backend = Arc::new(ks_replay::harness::Backend::new("firefox", 1, Vec::new()));
+    let clock = ks_replay::harness::FakeClock::new();
+    let reader: Arc<dyn FieldReader> = Arc::new(ks_replay::harness::CaretReader { backend: backend.clone() });
+    let mut core = bundle.core_over(backend.clone(), Some(reader), &clock, true);
+    let press = |core: &mut EngineCore, backend: &Arc<ks_replay::harness::Backend>, event: KeyEvent| {
+        backend.type_key(&event);
+        core.handle_inner(Arc::new(event)).expect("no failure");
+    };
+    let release = |core: &mut EngineCore, event: KeyEvent| {
+        core.handle_inner(Arc::new(KeyEvent { pressed: false, ..event })).expect("no failure");
+    };
+    let tap = |core: &mut EngineCore, backend: &Arc<ks_replay::harness::Backend>, ch: char, group: i32| {
+        let physical = ks_replay::harness::key_for_group(usize::try_from(group).expect("group"), ch).expect("key");
+        let ev = KeyEvent {
+            pressed: true,
+            keycode: physical.keycode,
+            key_name: ch.to_string(),
+            character: ch.to_string(),
+            characters: physical.strings(),
+            group,
+            state: if physical.shift { SHIFT_MASK } else { 0 },
+            ..KeyEvent::default()
+        };
+        press(core, backend, ev.clone());
+        release(core, ev);
+    };
+    let make_key = |ch: char, group: i32| {
+        let physical = ks_replay::harness::key_for_group(usize::try_from(group).expect("group"), ch).expect("key");
+        KeyEvent {
+            pressed: true,
+            keycode: physical.keycode,
+            key_name: ch.to_string(),
+            character: ch.to_string(),
+            characters: physical.strings(),
+            group,
+            state: if physical.shift { SHIFT_MASK } else { 0 },
+            ..KeyEvent::default()
+        }
+    };
+
+    // 1. Typo followed by `,` held while Space is pressed (rollover): correction runs on release and undo reverts it.
+    for ch in "привте".chars() {
+        tap(&mut core, &backend, ch, 1);
+    }
+    let comma = make_key(',', 1);
+    let space = make_key(' ', 1);
+    press(&mut core, &backend, comma.clone());
+    assert_eq!(core.pending.as_ref().map(|plan| plan.mode), Some("typo"), "typo planned at comma");
+    press(&mut core, &backend, space.clone());
+    assert_eq!(core.pending.as_ref().map(|plan| plan.mode), Some("typo"), "typo kept across rolled-over space");
+    release(&mut core, comma);
+    release(&mut core, space);
+    assert_eq!(backend.text().iter().collect::<String>(), "привет, ");
+    assert!(core.typo_correction_reversible(), "typo correction after rollover remains reversible");
+
+    // 2. Double capitals followed by `.` held while Space is pressed (rollover): case fix runs on release.
+    for ch in "ПРивет".chars() {
+        tap(&mut core, &backend, ch, 1);
+    }
+    let dot = make_key('.', 1);
+    let space2 = make_key(' ', 1);
+    press(&mut core, &backend, dot.clone());
+    assert_eq!(core.pending.as_ref().map(|plan| plan.mode), Some("case"), "case fix planned at dot");
+    press(&mut core, &backend, space2.clone());
+    assert_eq!(core.pending.as_ref().map(|plan| plan.mode), Some("case"), "case fix kept across rolled-over space");
+    release(&mut core, dot);
+    release(&mut core, space2);
+    assert_eq!(backend.text().iter().collect::<String>(), "привет, Привет. ");
+
+    bundle.take_back(core);
+    bundle.clean();
+}
+
+#[test]
+fn early_prefix_field_caches_input_buffer_only_until_new_word() {
+    use std::sync::atomic::AtomicUsize;
+    struct CountingReader {
+        reads: AtomicUsize,
+        field: Mutex<Option<FieldContext>>,
+    }
+    impl FieldReader for CountingReader {
+        fn read(&self, _application: &str, _window: i64) -> Option<FieldContext> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.field.lock().expect("not poisoned").clone()
+        }
+        fn status(&self) -> String {
+            "available".to_owned()
+        }
+    }
+
+    let mut bundle = Bundle::load(None);
+    let mut session = session(&mut bundle);
+    let core = &mut session.core;
+    core.settings.write(ks_config::constants::DETECTION_CONTEXT_READ_FIELD, true, false).expect("in memory");
+
+    // Case 1: editor exposes an empty input buffer -> read once at 4 letters, cached at 5 and 6.
+    let reader = Arc::new(CountingReader { reads: AtomicUsize::new(0), field: Mutex::new(Some(field("", ""))) });
+    core.context_policy.reader = Some(reader.clone());
+    core.strokes = keys("ghbd");
+    let (_, reason4) = core.early_prefix_field("ghbd", "firefox");
+    assert_eq!(reason4, "");
+    assert_eq!(reader.reads.load(Ordering::Relaxed), 1);
+    core.strokes.push(key('t'));
+    let (_, reason5) = core.early_prefix_field("ghbdt", "firefox");
+    assert_eq!(reason5, "");
+    assert_eq!(reader.reads.load(Ordering::Relaxed), 1, "cached across letter 5");
+    core.strokes.push(key('n'));
+    let (_, reason6) = core.early_prefix_field("ghbdtn", "firefox");
+    assert_eq!(reason6, "");
+    assert_eq!(reader.reads.load(Ordering::Relaxed), 1, "cached across letter 6");
+
+    // Case 2: editor exposes only the trailing single key in flight -> read once, cached after.
+    core.early_field = None;
+    reader.reads.store(0, Ordering::Relaxed);
+    *reader.field.lock().expect("not poisoned") = Some(field("d", ""));
+    core.strokes = keys("ghbd");
+    let _ = core.early_prefix_field("ghbd", "firefox");
+    assert_eq!(reader.reads.load(Ordering::Relaxed), 1);
+    core.strokes.push(key('t'));
+    let _ = core.early_prefix_field("ghbdt", "firefox");
+    assert_eq!(reader.reads.load(Ordering::Relaxed), 1, "cached when single char is not prefix");
+
+    // Case 3: a new word (different first stroke) invalidates the cached input-buffer entry and reads again.
+    reader.reads.store(0, Ordering::Relaxed);
+    *reader.field.lock().expect("not poisoned") = Some(field("hello ghbdt", ""));
+    core.strokes = keys("ghbdt");
+    let (fresh, reason) = core.early_prefix_field("ghbdt", "firefox");
+    assert_eq!(reason, "");
+    assert_eq!(reader.reads.load(Ordering::Relaxed), 1, "new word re-reads the field");
+    assert_eq!(fresh.field_id, "1");
+    assert_eq!(fresh.before, "hello ");
+
+    bundle.give_back(session);
     bundle.clean();
 }
