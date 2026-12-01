@@ -143,11 +143,15 @@ pub fn word_starts(model: &LanguageModel) -> Arc<WordStarts> {
         return starts;
     }
     let mut counts: HashMap<String, u32> = HashMap::new();
-    for (word, _) in model.frequencies.iter() {
+    model.frequencies.for_each(|word, _| {
         if pystr::len(word) > PAUSE_WORD_START_LETTERS {
-            *counts.entry(pystr::slice(word, None, Some(PAUSE_WORD_START_LETTERS.to::<i64>())).to_string()).or_insert(0) += 1;
+            let prefix = pystr::slice(word, None, Some(PAUSE_WORD_START_LETTERS.to::<i64>()));
+            match counts.get_mut(prefix) {
+                Some(count) => *count += 1,
+                None => drop(counts.insert(prefix.to_owned(), 1)),
+            }
         }
-    }
+    });
     let starts = Arc::new(WordStarts { counts });
     if cache.len() >= LAYOUT_GROUP_COUNT {
         cache.remove(0);

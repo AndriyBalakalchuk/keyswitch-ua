@@ -355,16 +355,16 @@
      "value_tokens": 70
     },
     "src/harness.rs": {
-     "value_tokens": 3
+     "value_tokens": 2
     },
     "src/lib.rs": {
      "expect_roots": 1
     },
     "src/main.rs": {
      "expect_roots": 1,
-     "literal_compares": 12,
-     "string_key_index": 35,
-     "value_tokens": 61
+     "literal_compares": 1,
+     "string_key_index": 14,
+     "value_tokens": 8
     },
     "tests/battery.rs": {
      "string_key_index": 3,
@@ -424,9 +424,9 @@
      "value_tokens": 8
     }
    },
-   "literal_compares": 24,
-   "string_key_index": 269,
-   "value_tokens": 657
+   "literal_compares": 13,
+   "string_key_index": 248,
+   "value_tokens": 603
   },
   "ks-text": {
    "expect_roots": 2,

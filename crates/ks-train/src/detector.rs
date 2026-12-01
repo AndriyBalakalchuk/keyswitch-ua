@@ -137,7 +137,7 @@ fn table_order(model: &LanguageModel, locale: &str) -> Vec<(String, i64)> {
             ordered.push((word, frequency));
         }
     }
-    let mut rest: Vec<(String, i64)> = model.frequencies.iter().filter(|(word, _)| !seen.contains(*word)).map(|(word, frequency)| (word.to_owned(), frequency)).collect();
+    let mut rest: Vec<(String, i64)> = model.frequencies.iter().filter(|(word, _)| !seen.contains(word)).collect();
     ordered.append(&mut rest);
     ordered
 }

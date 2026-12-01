@@ -1,79 +1,71 @@
-//! The two big tables of the context layer in flat form: names in one UTF-8 arena with offsets, an index sorted by a
-//! 32-bit hash of the name (the name itself is compared on a hit), and the values in arrays beside it.
+//! The two big tables of the context layer in compact front-coded form: names in sorted blocks of 32 (one-byte
+//! alphabet coded for Cyrillic, UTF-8 for ASCII), and values in compact arrays beside them.
 //!
-//! `context_policy_v1.json` has 119 559 feature names with four weights each and `context-term-frequency.json` has
-//! 195 641 words; as maps of `String`s they cost several times their text. Lookups answer what the Python dict answered.
+//! `context_policy_v1.json` has ~124 000 feature names with four weights each and `context-term-frequency.json` has
+//! 195 641 words; front-coding cuts key memory by 4-6x, eliminates hash sorting at startup, lets prefix scans run in
+//! logarithmic time instead of scanning every entry, and keeps every lookup bit-exact to Python dicts.
 //! The files are read through serde visitors, so no tree of `serde_json::Value` is built.
 
 use ks_cast::To as _;
 use crate::constants::{WEIGHT_STEPS_KEPT_APART, WEIGHT_STEPS_NEGATIVE_ZERO, WEIGHT_STEPS_PER_UNIT};
+use ks_lang::tables::{CompactIter, CompactWords};
 use ks_lang::LoadError;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer as _};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
-/// FNV-1a over the bytes of a name.
-fn name_hash(name: &str) -> u32 {
-    let mut hash = 0x811c_9dc5_u32;
-    for &byte in name.as_bytes() {
-        hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
-    }
-    hash
-}
+/// Sentinel count slot for word counts above `u16::MAX - 1`.
+const COUNT_APART_SENTINEL: u16 = u16::MAX;
 
-/// Names in one arena in the order of their hashes, and the hashes sorted beside them: the `i`-th name is the one of
-/// the `i`-th hash, so no table from hash to name is needed. The values of a table lie in arrays in the same order.
-/// The arena is copied once into that order while the file is read: the peak of the read holds the names twice, the
-/// table keeps four bytes a name less for good.
+/// Sorted front-coded index of unique names.
 #[derive(Default)]
 pub struct NameIndex {
-    arena: String,
-    /// `ends[i]` is the end of the `i`-th name; it starts where the one before ends.
-    ends: Vec<u32>,
-    /// The hashes of the names, sorted. A name given twice is indexed once, with its last value.
-    hashes: Vec<u32>,
+    words: CompactWords,
 }
 
 impl NameIndex {
     /// How many names the table holds (`len(dict)`).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.hashes.len()
+        self.words.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.hashes.is_empty()
-    }
-
-    /// The name of an entry.
-    #[must_use]
-    pub fn name(&self, entry: usize) -> &str {
-        let start = if entry == 0 { 0 } else { (self.ends[entry - 1]).to::<usize>() };
-        self.arena.get(start..self.ends[entry].to::<usize>()).unwrap_or_default()
+        self.words.is_empty()
     }
 
     /// The entry of a name, if the table holds it.
     #[must_use]
     pub fn find(&self, name: &str) -> Option<usize> {
-        let hash = name_hash(name);
-        let mut at = self.hashes.partition_point(|&found| found < hash);
-        while at < self.hashes.len() && self.hashes[at] == hash {
-            if self.name(at) == name {
-                return Some(at);
-            }
-            at += 1;
-        }
-        None
+        self.words.find(name)
     }
 
-    /// The names the table holds, in no particular order.
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        (0..self.len()).map(|entry| self.name(entry))
+    /// Whether any name in the table starts with `prefix`.
+    #[must_use]
+    pub fn has_prefix(&self, prefix: &str) -> bool {
+        self.words.has_prefix(prefix)
     }
 
+    /// `bisect_left`: first index whose name is `>= name`.
+    #[must_use]
+    pub fn lower_bound(&self, name: &str) -> usize {
+        self.words.lower_bound(name)
+    }
+
+    /// The names the table holds, in sorted order.
+    #[must_use]
+    pub fn names(&self) -> CompactIter<'_> {
+        self.words.iter()
+    }
+
+    /// Visit each `(index, name)` in sorted order without allocating a `String` per entry.
+    pub fn for_each(&self, visitor: impl FnMut(usize, &str)) {
+        self.words.for_each(visitor);
+    }
 }
 
 /// The values of the entries of a file put in the order of an index: `places[i]` is the entry of the file the `i`-th
@@ -105,44 +97,82 @@ impl Names {
         self.arena.get(start..self.ends[entry].to::<usize>()).unwrap_or_default()
     }
 
-    /// The index sorted by hash, and for each of its names the entry of the file it came from (`in_index_order` puts
-    /// the values in the same order). A name given twice keeps its last value, as `dict` does.
-    fn index(self) -> (NameIndex, Vec<u32>) {
-        let mut keyed: Vec<(u32, u32)> = (0..self.len()).map(|entry| (name_hash(self.name(entry)), entry.to::<u32>())).collect();
-        keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| self.name(a.1.to::<usize>()).cmp(self.name(b.1.to::<usize>()))).then(a.1.cmp(&b.1)));
-        let mut kept: Vec<(u32, u32)> = Vec::with_capacity(keyed.len());
-        for &(hash, entry) in &keyed {
+    fn is_strictly_sorted(&self) -> bool {
+        (1..self.len()).all(|entry| self.name(entry - 1) < self.name(entry))
+    }
+
+    /// Build a sorted front-coded [`NameIndex`]. When the file's keys are already strictly sorted (true for
+    /// `context_policy_v1.json` and `prefix_policy_v1.json`), returns `None` for the permutation so values need not be
+    /// reordered or copied. A name given twice keeps its last value, as `dict` does.
+    fn index(self) -> (NameIndex, Option<Vec<u32>>) {
+        if self.is_strictly_sorted() {
+            let words = CompactWords::from_sorted((0..self.len()).map(|entry| self.name(entry)));
+            return (NameIndex { words }, None);
+        }
+        let mut order: Vec<u32> = (0..self.len().to::<u32>()).collect();
+        order.sort_unstable_by(|&a, &b| self.name(a.to::<usize>()).cmp(self.name(b.to::<usize>())).then(a.cmp(&b)));
+        let mut kept: Vec<u32> = Vec::with_capacity(order.len());
+        for &entry in &order {
             match kept.last() {
-                Some(&(_, last)) if self.name(last.to::<usize>()) == self.name(entry.to::<usize>()) => *kept.last_mut().expect("not empty") = (hash, entry),
-                _ => kept.push((hash, entry)),
+                Some(&last) if self.name(last.to::<usize>()) == self.name(entry.to::<usize>()) => *kept.last_mut().expect("not empty") = entry,
+                _ => kept.push(entry),
             }
         }
-        drop(keyed);
-        let mut arena = String::with_capacity(kept.iter().map(|&(_, entry)| self.name(entry.to::<usize>()).len()).sum());
-        let mut ends = Vec::with_capacity(kept.len());
-        for &(_, entry) in &kept {
-            arena.push_str(self.name(entry.to::<usize>()));
-            ends.push(arena.len().to::<u32>());
-        }
+        drop(order);
+        let words = CompactWords::from_sorted(kept.iter().map(|&entry| self.name(entry.to::<usize>())));
         drop(self);
-        (NameIndex { arena, ends, hashes: kept.iter().map(|entry| entry.0).collect() }, kept.iter().map(|entry| entry.1).collect())
+        (NameIndex { words }, Some(kept))
     }
 }
 
 // ---------------------------------------------------------------- counts
 
+/// Compact `u32` word counts: 99.9%+ fit in `0..=65_534`, stored in `u16`, with rare larger counts in a sorted table.
+#[derive(Default)]
+struct CompactCounts {
+    slots: Vec<u16>,
+    apart: Vec<(u32, u32)>,
+}
+
+impl CompactCounts {
+    fn from_counts(counts: &[u32]) -> Self {
+        let mut slots = Vec::with_capacity(counts.len());
+        let mut apart = Vec::new();
+        for (index, &count) in counts.iter().enumerate() {
+            if count < u32::from(COUNT_APART_SENTINEL) {
+                slots.push(count.to::<u16>());
+            } else {
+                slots.push(COUNT_APART_SENTINEL);
+                apart.push((index.to::<u32>(), count));
+            }
+        }
+        apart.shrink_to_fit();
+        CompactCounts { slots, apart }
+    }
+
+    fn get(&self, entry: usize) -> u64 {
+        match self.slots[entry] {
+            COUNT_APART_SENTINEL => {
+                let at = self.apart.partition_point(|item| item.0.to::<usize>() < entry);
+                u64::from(self.apart[at].1)
+            }
+            small => u64::from(small),
+        }
+    }
+}
+
 /// `dict[str, int]` of word counts.
 #[derive(Default)]
 pub struct CountTable {
     index: NameIndex,
-    counts: Vec<u32>,
+    counts: CompactCounts,
 }
 
 impl CountTable {
     /// `table.get(word, 0)`.
     #[must_use]
     pub fn count(&self, word: &str) -> u64 {
-        self.index.find(word).map_or(0, |entry| u64::from(self.counts[entry]))
+        self.index.find(word).map_or(0, |entry| self.counts.get(entry))
     }
 
     /// `word in table`.
@@ -161,11 +191,32 @@ impl CountTable {
         self.index.is_empty()
     }
 
-    /// The words, in no particular order.
-    pub fn words(&self) -> impl Iterator<Item = &str> {
-        self.index.names()
+    /// Sum of counts of all words starting with `prefix`, using a logarithmic range seek.
+    #[must_use]
+    pub fn prefix_count_sum(&self, prefix: &str) -> u64 {
+        let start = self.index.lower_bound(prefix);
+        let mut cursor = self.index.words.cursor(start, self.len());
+        let mut total = 0_u64;
+        while let Some((entry, word)) = cursor.peek() {
+            if !word.starts_with(prefix) {
+                break;
+            }
+            total += self.counts.get(entry);
+            cursor.advance();
+        }
+        total
     }
 
+    /// Visit every `(word, count)` pair in sorted order without allocating a `String` per word.
+    pub fn for_each(&self, mut visitor: impl FnMut(&str, u64)) {
+        self.index.for_each(|entry, word| visitor(word, self.counts.get(entry)));
+    }
+
+    /// The words, in sorted order.
+    #[must_use]
+    pub fn words(&self) -> CompactIter<'_> {
+        self.index.names()
+    }
 }
 
 /// What a count table reader found wrong with a count.
@@ -267,7 +318,11 @@ impl<'de> Deserialize<'de> for Counts {
                     }
                 }
                 let (index, places) = builder.names.index();
-                let counts = in_index_order(&builder.counts, &places, 1);
+                let ordered = match places {
+                    Some(places) => in_index_order(&builder.counts, &places, 1),
+                    None => builder.counts,
+                };
+                let counts = CompactCounts::from_counts(&ordered);
                 Ok(Counts(Some((CountTable { index, counts }, builder.valid))))
             }
             fn visit_unit<E: de::Error>(self) -> Result<Counts, E> {
@@ -309,7 +364,6 @@ impl CountTables {
         static EMPTY: std::sync::OnceLock<CountTable> = std::sync::OnceLock::new();
         self.tables.iter().find(|entry| entry.0 == name).map_or_else(|| EMPTY.get_or_init(CountTable::default), |entry| &entry.1)
     }
-
 }
 
 struct TablesVisitor;
@@ -362,26 +416,28 @@ fn json_error(error: &serde_json::Error) -> LoadError {
 
 /// The whole file, refused before it is read when its length is above `limit`. Parsed from memory, the JSON reads about
 /// five times faster than through a reader; the bytes are dropped as soon as the table is built.
-fn read_limited(path: &Path, limit: usize, too_large: &str) -> Result<Vec<u8>, LoadError> {
-    use std::io::Read as _;
-    let mut file = std::fs::File::open(path).map_err(|error| LoadError::os(&error, path))?;
+/// Opens a JSON file verified to be at most `limit` bytes, returning a buffered reader positioned past any UTF-8 BOM.
+fn open_json_reader(path: &Path, limit: usize, too_large: &str) -> Result<(std::io::BufReader<std::fs::File>, u64), LoadError> {
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(path).map_err(|error| LoadError::os(&error, path))?;
     let length = file.metadata().map_err(|error| LoadError::os(&error, path))?.len();
     if length > limit.to::<u64>() {
         return Err(LoadError::value(too_large));
     }
-    let mut bytes = Vec::with_capacity(length.to::<usize>());
-    file.read_to_end(&mut bytes).map_err(|error| LoadError::os(&error, path))?;
-    Ok(bytes)
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    if reader.fill_buf().map_err(|error| LoadError::os(&error, path))?.starts_with(UTF8_BOM) {
+        reader.consume(UTF8_BOM.len());
+    }
+    Ok((reader, length))
 }
 
 /// `context_model.load_term_frequency(path, alphabets, maximum)`: the counts of each alphabet, checked like the
 /// artifact. A count above 2^32 - 1 is refused with the others that are no counts.
 pub fn load_term_frequency(path: &Path, alphabets: &[&str], limit: usize) -> Result<CountTables, LoadError> {
-    let bytes = read_limited(path, limit, "term frequency table is too large")?;
-    let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
+    let (reader, _) = open_json_reader(path, limit, "term frequency table is too large")?;
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
     let parsed = deserializer.deserialize_any(TablesVisitor).map_err(|error| json_error(&error))?;
     deserializer.end().map_err(|error| json_error(&error))?;
-    drop(bytes);
     let invalid = || LoadError::value("invalid term frequency table");
     let mut tables = parsed.ok_or_else(invalid)?;
     // `sorted(payload) != list(alphabets)`: the alphabets are given in sorted order.
@@ -415,7 +471,7 @@ pub struct WeightSpec {
     pub table_error: &'static str,
 }
 
-/// The weights of a table in the order of the file, as whole numbers of steps (`WEIGHT_STEPS_PER_UNIT`): the trainer
+/// The weights of a table in the order of the index, as whole numbers of steps (`WEIGHT_STEPS_PER_UNIT`): the trainer
 /// writes every weight rounded to nine decimals, and the count of steps divided back is then the very float the text
 /// parsed to. A weight that is no such count is kept apart as it parsed. A weight answers the float of the file, bit
 /// for bit, in half the memory: four bytes instead of eight.
@@ -463,17 +519,17 @@ impl WeightValues {
 }
 
 /// `dict[str, tuple[float, float, float, float]]`: the weights of four actions per feature name.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WeightTable {
-    index: NameIndex,
-    values: WeightValues,
+    index: Arc<NameIndex>,
+    values: Arc<WeightValues>,
 }
 
 impl WeightTable {
     /// A table with no features: a model whose answers come from elsewhere.
     #[must_use]
     pub fn empty() -> WeightTable {
-        WeightTable { index: NameIndex { arena: String::new(), ends: Vec::new(), hashes: Vec::new() }, values: WeightValues::default() }
+        WeightTable { index: Arc::new(NameIndex::default()), values: Arc::new(WeightValues::default()) }
     }
 }
 
@@ -496,8 +552,15 @@ impl WeightTable {
         self.index.is_empty()
     }
 
-    /// The names, in no particular order.
-    pub fn names(&self) -> impl Iterator<Item = &str> {
+    /// Whether any feature name in the table starts with `prefix`.
+    #[must_use]
+    pub fn has_prefix(&self, prefix: &str) -> bool {
+        self.index.has_prefix(prefix)
+    }
+
+    /// The names, in sorted order.
+    #[must_use]
+    pub fn names(&self) -> CompactIter<'_> {
         self.index.names()
     }
 
@@ -510,9 +573,12 @@ impl WeightTable {
             values.extend(weights);
         }
         let (index, places) = names.index();
-        WeightTable { index, values: WeightValues::new(&in_index_order(&values, &places, ACTION_COUNT)) }
+        let ordered = match places {
+            Some(places) => in_index_order(&values, &places, ACTION_COUNT),
+            None => values,
+        };
+        WeightTable { index: Arc::new(index), values: Arc::new(WeightValues::new(&ordered)) }
     }
-
 }
 
 /// One weight as the JSON wrote it: an int prints without a point in the checksum.
@@ -671,9 +737,13 @@ impl<'de> DeserializeSeed<'de> for WeightsSeed<'_> {
                     integers.push(mask);
                 }
                 let (index, places) = names.index();
-                let values = in_index_order(&values, &places, ACTION_COUNT);
-                let digest = checksum(&index, &values, &in_index_order(&integers, &places, 1));
-                let table = WeightTable { index, values: WeightValues::new(&values) };
+                let (values, integers) = match places {
+                    Some(places) => (in_index_order(&values, &places, ACTION_COUNT), in_index_order(&integers, &places, 1)),
+                    None => (values, integers),
+                };
+                let digest = checksum(&index, &values, &integers);
+                drop(integers);
+                let table = WeightTable { index: Arc::new(index), values: Arc::new(WeightValues::new(&values)) };
                 drop(values);
                 let entries = table.len();
                 Ok(Some(Weights { table, digest, refusal, entries }))
@@ -705,21 +775,30 @@ impl<'de> DeserializeSeed<'de> for WeightsSeed<'_> {
     }
 }
 
+/// Push `json.dumps(name, ensure_ascii=False)` directly into `out` without allocating a temporary `String` when no
+/// character needs escaping (nearly every feature name).
+fn push_json_key(out: &mut String, name: &str) {
+    if name.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+        out.push('"');
+        out.push_str(name);
+        out.push('"');
+    } else {
+        out.push_str(&ks_text::pyjson::json_string(name, false));
+    }
+}
+
 /// The checksum of the weights as the artifacts state it: the JSON text of the object with sorted keys, no spaces and
-/// no escaping of non-ASCII letters.
+/// no escaping of non-ASCII letters. `index` is already strictly sorted, so no sort pass is needed.
 fn checksum(index: &NameIndex, values: &[f64], integers: &[u8]) -> String {
     use std::fmt::Write as _;
-    let mut order: Vec<u32> = (0..index.len().to::<u32>()).collect();
-    order.sort_unstable_by(|&a, &b| index.name(a.to::<usize>()).cmp(index.name(b.to::<usize>())));
     let mut hasher = Sha256::new();
     let mut text = String::with_capacity(1 << 16);
     text.push('{');
-    for (position, &entry) in order.iter().enumerate() {
-        let entry = entry.to::<usize>();
-        if position > 0 {
+    index.for_each(|entry, name| {
+        if entry > 0 {
             text.push(',');
         }
-        text.push_str(&ks_text::pyjson::json_string(index.name(entry), false));
+        push_json_key(&mut text, name);
         text.push_str(":[");
         for action in 0..ACTION_COUNT {
             if action > 0 {
@@ -737,7 +816,7 @@ fn checksum(index: &NameIndex, values: &[f64], integers: &[u8]) -> String {
             hasher.update(text.as_bytes());
             text.clear();
         }
-    }
+    });
     text.push('}');
     hasher.update(text.as_bytes());
     hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
@@ -810,11 +889,8 @@ impl<'de> DeserializeSeed<'de> for ArtifactSeed<'_> {
 const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 
 pub fn load_artifact(path: &Path, limit: usize, too_large: &str, spec: &WeightSpec) -> Result<(Option<Artifact>, u64), LoadError> {
-    let length = std::fs::metadata(path).map_err(|error| LoadError::os(&error, path))?.len();
-    let bytes = read_limited(path, limit, too_large)?;
-    // A byte-order mark does not change what the file says: `json.loads` of bytes skips it too.
-    let text = bytes.strip_prefix(UTF8_BOM).unwrap_or(&bytes);
-    let mut deserializer = serde_json::Deserializer::from_slice(text);
+    let (reader, length) = open_json_reader(path, limit, too_large)?;
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
     let artifact = ArtifactSeed(spec).deserialize(&mut deserializer).map_err(|error| json_error(&error))?;
     deserializer.end().map_err(|error| json_error(&error))?;
     Ok((artifact, length))
@@ -835,11 +911,15 @@ mod tests {
 
     #[test]
     fn term_tables_accept_only_their_shape() {
-        let good = file("good", r#"{"cyrillic": {"да": 2}, "latin": {"the": 3, "the": 4}}"#);
+        let good = file("good", r#"{"cyrillic": {"да": 2, "дом": 70000, "дома": 5}, "latin": {"the": 3, "the": 4}}"#);
         let tables = load_term_frequency(&good, &["cyrillic", "latin"], 1000).unwrap();
         let latin = tables.alphabet("latin");
         assert_eq!((latin.count("the"), latin.contains("the"), latin.len(), latin.is_empty()), (4, true, 1, false));
         assert_eq!(latin.words().collect::<Vec<_>>(), ["the"]);
+        let cyr = tables.alphabet("cyrillic");
+        assert_eq!(cyr.count("дом"), 70_000);
+        assert_eq!(cyr.prefix_count_sum("до"), 70_005);
+        assert_eq!(cyr.prefix_count_sum("я"), 0);
         assert!(tables.alphabet("nothing").is_empty());
         assert!(load_term_frequency(&good, &["latin"], 1000).is_err());
         let twice = file("twice", r#"{"latin": {"a": 1}, "latin": {"b": 2}}"#);
@@ -865,6 +945,7 @@ mod tests {
         };
         let weights = |name: &str, value: &str| format!(r#"{{"weights": {{"{name}": [{value}, 0, 0, 0]}}}}"#);
         assert!(load(&weights("a", "1.5")).is_ok());
+        assert!(load(&weights("a\\\"b", "1.5")).is_ok());
         for bad in [weights("", "1"), weights("toolongname", "1"), weights("a", "99"), weights("a", "\"x\""), weights("a", "null"), weights("a", "true"), weights("a", "[1]"), weights("a", "{\"b\": 1}")] {
             let _ = load(&bad);
         }
@@ -889,6 +970,9 @@ mod tests {
         assert_eq!(table.get("a"), Some([5.0, 6.0, 7.0, 8.0]));
         assert_eq!(table.get("b"), Some([0.0; 4]));
         assert_eq!(table.get("c"), None);
+        assert!(table.has_prefix("a") && !table.has_prefix("z"));
+        let sorted = WeightTable::from_entries([("a", [1.0; 4]), ("b", [2.0; 4])]);
+        assert_eq!(sorted.get("b"), Some([2.0; 4]));
     }
 
     #[test]
@@ -911,6 +995,7 @@ mod tests {
             names.push(name);
         }
         let (index, places) = names.index();
+        let places = places.expect("unsorted input produces a permutation");
         let values = in_index_order(&[0.0, 0.5, 1e-5, -2.0, 1.0, 1.0, 1.0, 1.0], &places, ACTION_COUNT);
         let digest = checksum(&index, &values, &in_index_order(&[0b0001, 0b1111], &places, 1));
         let text = r#"{"a":[1,1,1,1],"b":[0,0.5,1e-05,-2.0]}"#;

@@ -62,10 +62,20 @@ impl PrefixTerms {
         let mut latin_terms: Vec<(String, TermEvidence)> = Vec::new();
         latin_terms.extend(identifiers.map(|term| (pystr::casefold(term), TermEvidence { identifier: true, ..TermEvidence::default() })));
         latin_terms.extend(protected.map(|term| (pystr::casefold(term), TermEvidence { protected: true, ..TermEvidence::default() })));
-        latin_terms.extend(latin.words().map(|term| (pystr::casefold(term), TermEvidence { count: latin.count(term), ..TermEvidence::default() })));
         latin_terms.retain(|(term, _)| !known_word(&read_as(term, "us", "ru"), 1));
-        let mut cyrillic_terms: Vec<(String, TermEvidence)> = cyrillic.words().map(|term| (pystr::casefold(term), TermEvidence { count: cyrillic.count(term), ..TermEvidence::default() })).collect();
-        cyrillic_terms.retain(|(term, _)| !known_word(&read_as(term, "ru", "us"), 0));
+        latin.for_each(|term, count| {
+            let folded = pystr::casefold(term);
+            if !known_word(&read_as(&folded, "us", "ru"), 1) {
+                latin_terms.push((folded, TermEvidence { count, ..TermEvidence::default() }));
+            }
+        });
+        let mut cyrillic_terms: Vec<(String, TermEvidence)> = Vec::new();
+        cyrillic.for_each(|term, count| {
+            let folded = pystr::casefold(term);
+            if !known_word(&read_as(&folded, "ru", "us"), 0) {
+                cyrillic_terms.push((folded, TermEvidence { count, ..TermEvidence::default() }));
+            }
+        });
         PrefixTerms { latin: sorted(latin_terms), cyrillic: sorted(cyrillic_terms) }
     }
 

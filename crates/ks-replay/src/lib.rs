@@ -4,3 +4,4 @@
 #![expect(clippy::disallowed_macros, clippy::disallowed_methods, reason = "temporary: this crate still handles its JSON as untyped trees; step 3 of the strict-json plan types them and removes this")]
 
 pub mod harness;
+pub mod runner;

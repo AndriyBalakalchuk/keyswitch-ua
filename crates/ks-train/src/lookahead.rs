@@ -449,21 +449,21 @@ fn lexical_short_pairs(tools: &Tools, models: &Lexicons) -> Result<Vec<(String, 
     let mut seen: HashSet<String> = HashSet::new();
     for group in 0..2_i64 {
         // The table is sorted by word.
-        for word in models[group.to::<usize>()].frequencies.words().iter() {
+        models[group.to::<usize>()].frequencies.words().for_each(|_, word| {
             let length = pystr::len(word);
             if length <= ACTION_SHORT_WORD_MAX_CHARACTERS || length > ACTION_DEFERRED_WORD_MAX_CHARACTERS || !pystr::isalpha(word) || supplement[group.to::<usize>()].contains(word) {
-                continue;
+                return;
             }
-            let Ok(alternate) = translated(word, group) else { continue };
+            let Ok(alternate) = translated(word, group) else { return };
             if !real(&alternate, 1 - group) || !tools.deferred_isolated(word, &alternate, group) || tools.is_refused(&[word, &alternate]) {
-                continue;
+                return;
             }
             // Both lexicons name the same physical pair; it enters once, in the reading met first.
             if !seen.insert(physical(word)) {
-                continue;
+                return;
             }
             pairs.push((word.to_owned(), alternate, group));
-        }
+        });
     }
     Ok(pairs)
 }

@@ -240,36 +240,60 @@ pub fn one_typo_from_word(text: &str, model: &LanguageModel) -> bool {
     if pystr::len(&word) < CONTEXT_TYPO_MIN_CHARACTERS || word != pystr::casefold(text) || !pystr::isalpha(&word) || model.frequencies.get_or_zero(&word) != 0 {
         return false;
     }
-    let known = |candidate: &str| model.frequencies.get_or_zero(candidate) != 0;
-    let letters: Vec<char> = BOUNDARY_MISSING_LETTERS.iter().find(|entry| entry.0 == model.locale).map_or("", |entry| entry.1).chars().collect();
-    let chars: Vec<char> = word.chars().collect();
-    // head + letter + tail, the letter optional.
-    let assembled = |head: &[char], middle: Option<char>, tail: &[char]| -> String {
-        let mut text: String = head.iter().collect();
-        text.extend(middle);
-        text.extend(tail);
-        text
-    };
-    for (index, &current) in chars.iter().enumerate() {
-        let (head, tail) = (&chars[..index], &chars[index + 1..]);
-        if known(&assembled(head, None, tail)) {
+    let letters = BOUNDARY_MISSING_LETTERS.iter().find(|entry| entry.0 == model.locale).map_or("", |entry| entry.1);
+    let mut bounds: Vec<(usize, char)> = word.char_indices().collect();
+    let count = bounds.len();
+    bounds.push((word.len(), '\0'));
+    let mut candidate = String::with_capacity(word.len() + 4);
+    for index in 0..count {
+        let (start, current) = bounds[index];
+        let next = bounds[index + 1].0;
+        let head = word.get(..start).unwrap_or_default();
+        let tail = word.get(next..).unwrap_or_default();
+        candidate.clear();
+        candidate.push_str(head);
+        candidate.push_str(tail);
+        if model.frequencies.get_or_zero(&candidate) != 0 {
             return true;
         }
-        if let Some(&first) = tail.first() {
-            // head + tail[:1] + current + tail[1:]
-            let mut swapped: String = head.iter().collect();
-            swapped.push(first);
-            swapped.push(current);
-            swapped.extend(&tail[1..]);
-            if known(&swapped) {
+        if index + 1 < count {
+            let first = bounds[index + 1].1;
+            let after_swap = bounds[index + 2].0;
+            candidate.clear();
+            candidate.push_str(head);
+            candidate.push(first);
+            candidate.push(current);
+            candidate.push_str(word.get(after_swap..).unwrap_or_default());
+            if model.frequencies.get_or_zero(&candidate) != 0 {
                 return true;
             }
         }
-        if letters.iter().any(|&letter| letter != current && known(&assembled(head, Some(letter), tail))) {
-            return true;
+        for letter in letters.chars() {
+            if letter != current {
+                candidate.clear();
+                candidate.push_str(head);
+                candidate.push(letter);
+                candidate.push_str(tail);
+                if model.frequencies.get_or_zero(&candidate) != 0 {
+                    return true;
+                }
+            }
         }
     }
-    (0..=chars.len()).any(|index| letters.iter().any(|&letter| known(&assembled(&chars[..index], Some(letter), &chars[index..]))))
+    for &(split, _) in &bounds {
+        let head = word.get(..split).unwrap_or_default();
+        let tail = word.get(split..).unwrap_or_default();
+        for letter in letters.chars() {
+            candidate.clear();
+            candidate.push_str(head);
+            candidate.push(letter);
+            candidate.push_str(tail);
+            if model.frequencies.get_or_zero(&candidate) != 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------- the count tables
@@ -291,7 +315,7 @@ impl AffixCounts {
         // Built on the first word that asks, which then waited for it: a text for every affix of every word was half a
         // million allocations. An affix is copied once, when it is first met; the letters' places reuse one buffer.
         let mut chars: Vec<(usize, char)> = Vec::new();
-        for word in table.words() {
+        table.for_each(|word, _| {
             chars.clear();
             chars.extend(word.char_indices());
             for size in crate::constants::TERM_HEAD_ENDING_LETTERS {
@@ -303,7 +327,7 @@ impl AffixCounts {
                     }
                 }
             }
-        }
+        });
         let mut entries: Vec<(String, u32)> = counts.into_iter().collect();
         entries.sort_unstable();
         AffixCounts { entries }
@@ -582,6 +606,7 @@ pub fn first_greatest(probabilities: &[f64; ACTION_COUNT]) -> usize {
     best
 }
 
+#[derive(Clone)]
 pub struct ContextModel {
     pub weights: WeightTable,
     pub version: String,
@@ -614,7 +639,7 @@ pub type PredictAnswer = std::sync::Arc<dyn Fn(&ContextEvidence) -> ContextPredi
 
 impl ContextModel {
     pub fn new(weights: WeightTable, version: &str, conversion_threshold: f64, tables: std::sync::Arc<TermTables>) -> Self {
-        let answers = |prefix: &str| weights.names().any(|name| name.starts_with(prefix));
+        let answers = |prefix: &str| weights.has_prefix(prefix);
         let flags = (
             answers(LETTER_FEATURE_PREFIX),
             answers(VARIABLE_FEATURE_PREFIX),
@@ -654,7 +679,13 @@ impl ContextModel {
             weight_error: "invalid context weight",
             table_error: "invalid context weights",
         };
-        let (artifact, length) = load_artifact(path, MAX_CONTEXT_ACTION_MODEL_BYTES, "context model is too large", &spec)?;
+        let (loaded_artifact, loaded_tables) = std::thread::scope(|scope| {
+            let tables_handle = scope.spawn(|| TermTables::load(models_dir));
+            let artifact_result = load_artifact(path, MAX_CONTEXT_ACTION_MODEL_BYTES, "context model is too large", &spec);
+            let tables_result = tables_handle.join().expect("term tables loader thread did not panic");
+            (artifact_result, tables_result)
+        });
+        let (artifact, length) = loaded_artifact?;
         let artifact = artifact.ok_or_else(|| LoadError::value("context model must be an object"))?;
         let payload = &artifact.payload;
         // An action model (schema 3) is written one feature to a line and may be larger; every other schema keeps its limit.
@@ -672,7 +703,7 @@ impl ContextModel {
         let feature_version = feature_version.expect("checked above");
         // The model is not whole without the table of how often each reading occurs. It is read here, before the keyboard
         // hook starts, and not on the first word typed.
-        let tables = TermTables::load(models_dir)?;
+        let tables = loaded_tables?;
         let weights = artifact.weights.ok_or_else(|| LoadError::value(spec.table_error))?;
         // Up to six feature spaces, each with its own budget in the recipe (MAX_CONTEXT_ACTION_MODEL_FEATURES).
         if weights.entries == 0 || weights.entries > spec.max_entries {
@@ -701,12 +732,12 @@ impl ContextModel {
             _ => return Err(LoadError::value("unsafe context threshold")),
         };
         let table = weights.table;
-        if table.names().any(|name| name.starts_with(SHORT_FEATURE_PREFIX) || name.starts_with(COMMON_FEATURE_PREFIX)) {
+        if table.has_prefix(SHORT_FEATURE_PREFIX) || table.has_prefix(COMMON_FEATURE_PREFIX) {
             // The short-token and common-reading heads ask their table about many a short word typed after text: it is
             // read here, before the keyboard hook starts, as the term table is.
             tables.short()?;
         }
-        if table.names().any(|name| name.starts_with(UPPER_FEATURE_PREFIX)) {
+        if table.has_prefix(UPPER_FEATURE_PREFIX) {
             // The upper-case head asks its table about every token in capitals: read before the hook starts too.
             tables.capitals()?;
         }
@@ -793,20 +824,54 @@ impl ContextModel {
         let Ok(features) = extract_action_features(item, &self.tables) else {
             return self.unsupported();
         };
+        let text_field = ACTION_FEATURE_CHARACTER_TEXT_FIELD_INDEX;
         let mut scores = [0.0_f64; ACTION_COUNT];
+        let mut signs_only = false;
+        let mut saw_lettered = [false; 2];
+        let mut has_weight = [false; 2];
         for (name, &value) in &features {
-            if let Some(weights) = self.weights.get(name) {
+            if name.starts_with(DIGIT_DOT_FEATURE_PREFIX) {
+                signs_only = true;
+            }
+            let found = self.weights.get(name);
+            if let Some(weights) = found {
                 for (index, &weight) in weights.iter().enumerate() {
                     scores[index] += weight * value;
                 }
             }
+            let bare = name.strip_prefix(LETTER_FEATURE_PREFIX).unwrap_or(name);
+            let bare = bare.strip_prefix(KEPT_FEATURE_PREFIX).unwrap_or(bare);
+            let side = if bare.starts_with("source:char:") {
+                Some(0usize)
+            } else if bare.starts_with("target:char:") {
+                Some(1usize)
+            } else {
+                None
+            };
+            if let Some(side) = side
+                && (!saw_lettered[side] || !has_weight[side])
+                && bare.splitn(text_field + 1, ':').nth(text_field).is_some_and(|gram| gram.chars().any(ucd::isalpha))
+            {
+                saw_lettered[side] = true;
+                if found.is_some() {
+                    has_weight[side] = true;
+                }
+            }
         }
-        self.prediction_of(&scores, &features)
+        let supported = (0..2).all(|side| has_weight[side] || (signs_only && !saw_lettered[side]));
+        self.finish_prediction(&scores, supported)
     }
 
     /// The answer of the scores; scores that are no numbers are no answer.
     #[must_use]
     pub fn prediction_of(&self, scores: &[f64; ACTION_COUNT], features: &FeatureMap) -> ContextPrediction {
+        if !scores.iter().all(|score| score.is_finite()) {
+            return self.unsupported();
+        }
+        self.finish_prediction(scores, self.supports_features(features))
+    }
+
+    fn finish_prediction(&self, scores: &[f64; ACTION_COUNT], supported: bool) -> ContextPrediction {
         if !scores.iter().all(|score| score.is_finite()) {
             return self.unsupported();
         }
@@ -823,7 +888,6 @@ impl ContextModel {
             // for `pr` and stayed; asked beside `и` the same model converts it at p=1.00.
             action = ContextAction::Suggest;
         }
-        let supported = self.supports_features(features);
         if !supported && matches!(action, ContextAction::Keep | ContextAction::Convert) {
             action = ContextAction::Suggest;
         }

@@ -99,15 +99,19 @@ fn has_alpha(text: &str) -> bool {
     text.chars().any(ucd::isalpha)
 }
 
-/// `low <= char.casefold() <= high`, as the strings compare.
-fn fold_between(c: char, low: &str, high: &str) -> bool {
-    let mut buffer = [0_u8; 4];
-    let folded = pystr::casefold(c.encode_utf8(&mut buffer));
-    low <= folded.as_str() && folded.as_str() <= high
+/// Every Unicode character whose Python `casefold()` lies in `'а'..='я'` or equals `'ё'`.
+fn cyrillic_letter(c: char) -> bool {
+    matches!(c, 'А'..='я' | 'Ё' | 'ё' | '\u{1c80}'..='\u{1c86}')
 }
 
-fn cyrillic_letter(c: char) -> bool {
-    fold_between(c, "а", "я") || pystr::casefold(c.encode_utf8(&mut [0_u8; 4])) == "ё"
+/// Every Unicode character whose Python `casefold()` lies in `'а'..='я'`.
+fn fold_cyrillic_plain(c: char) -> bool {
+    matches!(c, 'А'..='я' | '\u{1c80}'..='\u{1c86}')
+}
+
+/// Every Unicode character whose Python `casefold()` lies in `'a'..='z'`.
+fn fold_latin(c: char) -> bool {
+    c.is_ascii_alphabetic() || matches!(c, 'ß' | 'İ' | 'ſ' | 'ǰ' | '\u{1e96}'..='\u{1e9a}' | 'ẞ' | 'K' | '\u{fb00}'..='\u{fb06}')
 }
 
 fn all_cyrillic(text: &str) -> bool {
@@ -215,9 +219,14 @@ fn head_pairs<S: AsRef<str>>(prefix: &str, names: &[S], suffix: &str) -> Pairs {
     names.iter().map(|name| (format!("{prefix}{}{suffix}", name.as_ref()), 1.0)).collect()
 }
 
+/// `{prefix + name: value for name, value in features.items() if value}` over the first `limit` entries.
+fn prefixed_n(prefix: &str, features: &FeatureMap, limit: usize) -> Pairs {
+    features.iter().take(limit).filter(|(_, value)| **value != 0.0).map(|(name, &value)| (format!("{prefix}{name}"), value)).collect()
+}
+
 /// `{prefix + name: value for name, value in features.items() if value}`.
 fn prefixed(prefix: &str, features: &FeatureMap) -> Pairs {
-    features.iter().filter(|(_, value)| **value != 0.0).map(|(name, &value)| (format!("{prefix}{name}"), value)).collect()
+    prefixed_n(prefix, features, features.len())
 }
 
 fn update(features: &mut FeatureMap, pairs: Pairs) {
@@ -229,17 +238,36 @@ fn update(features: &mut FeatureMap, pairs: Pairs) {
 // ---------------------------------------------------------------- the shared features
 
 fn characters(features: &mut FeatureMap, label: &str, text: &str, direction: &str) {
+    use std::fmt::Write as _;
     if text.is_empty() {
         return;
     }
-    let padded: Vec<char> = std::iter::once('^').chain(text.chars()).chain(std::iter::once('$')).collect();
+    let mut padded = String::with_capacity(text.len() + 2);
+    padded.push('^');
+    padded.push_str(text);
+    padded.push('$');
+    let mut offsets: Vec<usize> = padded.char_indices().map(|(offset, _)| offset).collect();
+    offsets.push(padded.len());
+    let char_len = offsets.len() - 1;
+    let mut name = String::with_capacity(label.len() + 24);
     for &order in ACTION_FEATURE_NGRAM_ORDERS {
-        let grams = (padded.len() + 1).saturating_sub(order);
+        let grams = (char_len + 1).saturating_sub(order);
+        if grams == 0 {
+            continue;
+        }
+        let step = 1.0 / grams.to::<f64>().sqrt();
+        name.clear();
+        write!(name, "{label}:char:{direction}:{order}:").expect("a String takes any text");
+        let prefix_len = name.len();
         for index in 0..grams {
-            let gram: String = padded[index..index + order].iter().collect();
-            let name = format!("{label}:char:{direction}:{order}:{gram}");
-            let found = features.get(&name).copied().unwrap_or(0.0);
-            features.insert(name, py_min(ACTION_FEATURE_CHARACTER_WEIGHT_CAP, found + 1.0 / grams.to::<f64>().sqrt()));
+            let gram = padded.get(offsets[index]..offsets[index + order]).unwrap_or_default();
+            name.truncate(prefix_len);
+            name.push_str(gram);
+            if let Some(slot) = features.get_mut(&name) {
+                *slot = py_min(ACTION_FEATURE_CHARACTER_WEIGHT_CAP, *slot + step);
+            } else {
+                features.insert(name.clone(), py_min(ACTION_FEATURE_CHARACTER_WEIGHT_CAP, step));
+            }
         }
     }
 }
@@ -327,8 +355,12 @@ fn term_features(features: &mut FeatureMap, item: &ContextEvidence, direction: &
         insert(features, format!("{opening}:line:{state}:direction:{direction}"), 1.0);
     }
     let (latin, cyrillic) = if item.source_group == 0 { (&item.original, &item.alternative) } else { (&item.alternative, &item.original) };
-    insert(features, format!("latin:dot:direction:{direction}"), f64::from(flag(latin_dot(latin))));
-    insert(features, format!("latin:underscore:direction:{direction}"), f64::from(flag(pystr::strip_chars(latin, "_").contains('_'))));
+    if latin_dot(latin) {
+        insert(features, format!("latin:dot:direction:{direction}"), 1.0);
+    }
+    if pystr::strip_chars(latin, "_").contains('_') {
+        insert(features, format!("latin:underscore:direction:{direction}"), 1.0);
+    }
     let cyrillic_known = if item.source_group == 1 { item.source_known } else { item.target_known };
     let latin_bucket = own_bucket(item, latin, "latin", tables);
     let cyrillic_bucket = if cyrillic_known { "lexicon" } else { own_bucket(item, cyrillic, "cyrillic", tables) };
@@ -444,7 +476,7 @@ pub fn extract_action_features(item: &ContextEvidence, tables: &TermTables) -> C
     let length = ACTION_FEATURE_LENGTH_BUCKET_MAX_CHARACTERS.min(count(&item.original).max(count(&item.alternative)));
     let baseline = flag(item.baseline_convert);
     let bound = ACTION_FEATURE_WORD_SCORE_BOUND;
-    let mut features = FeatureMap::new();
+    let mut features = FeatureMap::with_capacity(256);
     for (name, value) in [
         ("bias".to_string(), 1.0),
         (format!("direction:{direction}"), 1.0),
@@ -505,10 +537,19 @@ pub fn extract_action_features(item: &ContextEvidence, tables: &TermTables) -> C
         let raw_length = count(raw).max(1).to::<f64>();
         insert(&mut features, format!("{label}:case:{case}"), 1.0);
         insert(&mut features, format!("{label}:script:{}", script(text)), 1.0);
-        insert(&mut features, format!("{label}:length"), count(text).to::<f64>() / ACTION_FEATURE_WORD_MAX_CHARACTERS.to::<f64>());
-        insert(&mut features, format!("{label}:digits"), (raw.chars().filter(|&c| ucd::isdigit(c)).count()).to::<f64>() / raw_length);
+        let text_len = count(text);
+        if text_len != 0 {
+            insert(&mut features, format!("{label}:length"), text_len.to::<f64>() / ACTION_FEATURE_WORD_MAX_CHARACTERS.to::<f64>());
+        }
+        let digit_count = raw.chars().filter(|&c| ucd::isdigit(c)).count();
+        if digit_count != 0 {
+            insert(&mut features, format!("{label}:digits"), digit_count.to::<f64>() / raw_length);
+        }
         for mark in ",.;[]'’`-_/@\\=<>\"".chars() {
-            insert(&mut features, format!("{label}:mark:{:04x}", mark.to::<u32>()), char_count(raw, mark).to::<f64>() / raw_length);
+            let n = char_count(raw, mark);
+            if n != 0 {
+                insert(&mut features, format!("{label}:mark:{:04x}", mark.to::<u32>()), n.to::<f64>() / raw_length);
+            }
         }
     }
     for (label, raw) in [
@@ -534,23 +575,38 @@ pub fn extract_action_features(item: &ContextEvidence, tables: &TermTables) -> C
             raw.get(..raw.len() - pystr::lstrip(raw).len()).unwrap_or_default()
         };
         let whitespace = first(whitespace, ACTION_FEATURE_WHITESPACE_MAX_CHARACTERS);
-        let limit = ACTION_FEATURE_WHITESPACE_MAX_CHARACTERS.to::<f64>();
-        insert(&mut features, format!("{label}:space_count"), count(whitespace).to::<f64>() / limit);
-        for c in sorted_chars(whitespace) {
-            insert(&mut features, format!("{label}:space:{:04x}", c.to::<u32>()), char_count(whitespace, c).to::<f64>() / limit);
+        let ws_len = count(whitespace);
+        if ws_len != 0 {
+            let limit = ACTION_FEATURE_WHITESPACE_MAX_CHARACTERS.to::<f64>();
+            insert(&mut features, format!("{label}:space_count"), ws_len.to::<f64>() / limit);
+            for c in sorted_chars(whitespace) {
+                insert(&mut features, format!("{label}:space:{:04x}", c.to::<u32>()), char_count(whitespace, c).to::<f64>() / limit);
+            }
         }
     }
     let short = ACTION_FEATURE_SHORT_TEXT_CHARACTERS.to::<f64>();
     let tail = first(&item.literal_tail, ACTION_FEATURE_SHORT_TEXT_CHARACTERS);
-    insert(&mut features, "tail:length".to_string(), count(tail).to::<f64>() / short);
-    insert(&mut features, "tail:overflow".to_string(), f64::from(flag(count(&item.literal_tail) > ACTION_FEATURE_SHORT_TEXT_CHARACTERS)));
+    let tail_len = count(tail);
+    if tail_len != 0 {
+        insert(&mut features, "tail:length".to_string(), tail_len.to::<f64>() / short);
+    }
+    if count(&item.literal_tail) > ACTION_FEATURE_SHORT_TEXT_CHARACTERS {
+        insert(&mut features, "tail:overflow".to_string(), 1.0);
+    }
     for c in sorted_chars(tail) {
         insert(&mut features, format!("tail:char:{:04x}", c.to::<u32>()), char_count(tail, c).to::<f64>() / short);
     }
     let boundary = first(&item.boundary_text, ACTION_FEATURE_SHORT_TEXT_CHARACTERS);
-    insert(&mut features, "boundary:length".to_string(), count(boundary).to::<f64>() / short);
-    insert(&mut features, "boundary:overflow".to_string(), f64::from(flag(count(&item.boundary_text) > ACTION_FEATURE_SHORT_TEXT_CHARACTERS)));
-    insert(&mut features, "boundary:isspace".to_string(), f64::from(flag(pystr::isspace(boundary))));
+    let boundary_len = count(boundary);
+    if boundary_len != 0 {
+        insert(&mut features, "boundary:length".to_string(), boundary_len.to::<f64>() / short);
+    }
+    if count(&item.boundary_text) > ACTION_FEATURE_SHORT_TEXT_CHARACTERS {
+        insert(&mut features, "boundary:overflow".to_string(), 1.0);
+    }
+    if pystr::isspace(boundary) {
+        insert(&mut features, "boundary:isspace".to_string(), 1.0);
+    }
     for c in sorted_chars(boundary) {
         insert(&mut features, format!("boundary:char:{:04x}", c.to::<u32>()), char_count(boundary, c).to::<f64>() / short);
     }
@@ -630,13 +686,13 @@ fn heads(item: &ContextEvidence, direction: &str, features: FeatureMap, tables: 
         if cyrletter_question(&item.original, &item.alternative, &item.field.before, &item.trigger) {
             // Nor a Latin letter meant as a Russian word of one letter after Russian text, waiting before a word typed in
             // the Russian layout (`d когда`): the Cyrillic-letter head answers it beside every next word.
-            let evidence = cyrletter_evidence(item, direction, &kept, tables);
+            let evidence = cyrletter_evidence(item, direction, &kept, kept.len(), tables);
             update(&mut kept, evidence);
         }
         if digit_dot_question(&item.original, &item.alternative, &item.trigger) {
             // Nor digits with `ю` waiting before a word kept as typed (`2ю потом`, `1ю5ю3 и`): the digit-dot head answers
             // there too.
-            let evidence = digit_dot_evidence(item, direction, &kept, tables);
+            let evidence = digit_dot_evidence(item, direction, &kept, kept.len(), tables);
             update(&mut kept, evidence);
         }
         if upper_question(&item.original, &item.alternative, &item.field.before, tables)? {
@@ -646,8 +702,9 @@ fn heads(item: &ContextEvidence, direction: &str, features: FeatureMap, tables: 
         }
         return Ok(kept);
     }
-    let mut result = FeatureMap::new();
-    update(&mut result, prefixed("", &features));
+    let mut result = features;
+    result.retain(|_, value| *value != 0.0);
+    let base_len = result.len();
     if capitals_question(&item.original, &item.field.before) {
         // The class the capitals head answers: its features once more under their own names, beside the shared ones, so
         // a head fitted onto a frozen model moves no decision outside the class. `BP` in English prose read `ИЗ` at
@@ -661,29 +718,34 @@ fn heads(item: &ContextEvidence, direction: &str, features: FeatureMap, tables: 
         // row of the corpus sits in quarantine, and the frozen model's verdict on `d` in `разрабатывал и d документ` was
         // no opinion (convert at p=0.998 in the owner's field, keep at 0.93 on public text). The Cyrillic-letter head
         // answers it.
-        update(&mut result, cyrletter_evidence(item, direction, &features, tables));
+        let evidence = cyrletter_evidence(item, direction, &result, base_len, tables);
+        update(&mut result, evidence);
     }
     if digit_dot_question(&item.original, &item.alternative, &item.trigger) {
         // Digits with `ю` typed in the Russian layout: a lone letter to the frozen model, which waited on `2ю` at p=0.999
         // where `2.` was meant (the owner's typing), and left `1ю5ю3` a suggestion, its reading `1.5.3` holding no letter the
         // weights know. The digit-dot head answers it.
-        update(&mut result, digit_dot_evidence(item, direction, &features, tables));
+        let evidence = digit_dot_evidence(item, direction, &result, base_len, tables);
+        update(&mut result, evidence);
     }
     if quote_question(&item.original, &item.alternative, &item.trigger) {
         // `@` and Latin letters whose other reading is a quotation mark and Cyrillic letters: the frozen model left `@Z`
         // where `"Я` opened a Russian message begun in the other layout. The quote head answers it.
-        update(&mut result, quote_evidence(item, direction, &features, tables));
+        let evidence = quote_evidence(item, direction, &result, base_len, tables);
+        update(&mut result, evidence);
     }
     if dash_question(&item.original, &item.alternative, &item.trigger) {
         // A command-line flag in either layout: the frozen model read its leading sign, and `-v` after `git` became `-м`
         // at p=0.9995 (the owner's typing). The dash head answers it.
-        update(&mut result, dash_evidence(item, direction, &features, tables));
+        let evidence = dash_evidence(item, direction, &result, base_len, tables);
+        update(&mut result, evidence);
     }
     if resume_question(&item.original, &item.alternative, &item.field.before, &item.field.after, origin) {
         // A short word right after Latin text asked again once its next word is planned for conversion: no head answered
         // it, and with Hunspell, which knows `f` and `z` as English words, the frozen model kept `а` in `seek() , f там`
         // and `я` in `TSet - z использовал` (the resume head).
-        update(&mut result, resume_evidence(item, direction, &features, tables));
+        let evidence = resume_evidence(item, direction, &result, base_len, tables);
+        update(&mut result, evidence);
     }
     if alone_question(&item.original, &item.alternative, &item.field.before, &item.field.after, &item.trigger, tables)? {
         // The class the lone-word head answers, in the same way: every corpus frame of it was deferred, so the frozen
@@ -738,7 +800,8 @@ fn heads(item: &ContextEvidence, direction: &str, features: FeatureMap, tables: 
         // `webjs` typed right earlier in the same field, `мгуоы` (`vuejs`), `реьч` (`htmx`) (the owner's typing,
         // 13.10.2026), and the last word of a short Russian message, a word no table counts, typed in the English layout
         // (test v56).
-        update(&mut result, prefixed(UNKNOWN_FEATURE_PREFIX, &features));
+        let copy = prefixed_n(UNKNOWN_FEATURE_PREFIX, &result, base_len);
+        update(&mut result, copy);
         update(&mut result, unknown_evidence(item));
     }
     if joined_question(&item.original) {
@@ -746,7 +809,8 @@ fn heads(item: &ContextEvidence, direction: &str, features: FeatureMap, tables: 
         // and evidence of its own. No term table counts such a token, so the shared features read no count of it at all,
         // and the frozen model kept `Re-re!` after a Russian sentence, meant as `Ку-ку!`, at p=0.99 (sealed test v58,
         // both pairs); the head reads the counts of its words.
-        update(&mut result, prefixed(JOINED_FEATURE_PREFIX, &features));
+        let copy = prefixed_n(JOINED_FEATURE_PREFIX, &result, base_len);
+        update(&mut result, copy);
         update(&mut result, joined_evidence(item, tables));
     }
     if brief_question(&item.original, &item.alternative, &item.field.before, &item.field.after, tables)?
@@ -1033,7 +1097,7 @@ fn resume_word(token: &str) -> &str {
 /// without it, is gone), and evidence of its own: how often the Latin word before it occurs in English prose and among
 /// the Latin words of Russian technical text, how often the next word as planned occurs, the signs between the Latin
 /// word and it, whether Hunspell knows each reading, the leading sign, the number of letters and their case.
-fn resume_evidence(item: &ContextEvidence, direction: &str, features: &FeatureMap, tables: &TermTables) -> Pairs {
+fn resume_evidence(item: &ContextEvidence, direction: &str, features: &FeatureMap, base_len: usize, tables: &TermTables) -> Pairs {
     let before = last(&item.field.before, ACTION_FEATURE_BEFORE_CONTEXT_CHARACTERS);
     let chars: Vec<char> = before.chars().collect();
     let at = chars.iter().rposition(|&c| ucd::isalpha(c)).expect("the question found a letter");
@@ -1066,7 +1130,7 @@ fn resume_evidence(item: &ContextEvidence, direction: &str, features: &FeatureMa
     ];
     names.extend(neighbour_names("previous_word", previous, tables));
     names.extend(neighbour_names("next_word", first_word(&item.field.after), tables));
-    let mut pairs = prefixed(RESUME_FEATURE_PREFIX, features);
+    let mut pairs = prefixed_n(RESUME_FEATURE_PREFIX, features, base_len);
     pairs.extend(head_pairs(RESUME_FEATURE_PREFIX, &names, &format!(":direction:{direction}")));
     pairs
 }
@@ -1149,7 +1213,7 @@ pub fn unknown_shape(original: &str) -> bool {
 /// The Cyrillic reading of a token of the head's shape: the token itself, or the Russian letters of its keys.
 #[must_use]
 pub fn unknown_cyrillic(original: &str) -> String {
-    if original.chars().any(|c| fold_between(c, "а", "я")) { original.to_string() } else { translate(original, "us", "ru") }
+    if original.chars().any(fold_cyrillic_plain) { original.to_string() } else { translate(original, "us", "ru") }
 }
 
 /// The words of the text before a token, as the unknown-token head compares readings with them.
@@ -1202,7 +1266,7 @@ pub fn joined_question(original: &str) -> bool {
     if joined_parts(original).is_some() {
         return true;
     }
-    let latin = original.chars().any(|c| fold_between(c, "a", "z"));
+    let latin = original.chars().any(fold_latin);
     let other = if latin { translate(original, "us", "ru") } else { translate(original, "ru", "us") };
     joined_parts(&other).is_some()
 }
@@ -1407,7 +1471,7 @@ fn variable_evidence(item: &ContextEvidence, tables: &TermTables) -> Pairs {
         format!("case:{}", if pystr::isupper(&item.original) { "upper" } else { "lower" }),
         format!("previous:{}", term_bucket(&previous, "russian", tables)),
         format!("code:{}", flag(any_in(VARIABLE_CODE_SIGNS, tail))),
-        format!("latin:{}", flag(tail.chars().any(|c| fold_between(c, "a", "z")))),
+        format!("latin:{}", flag(tail.chars().any(fold_latin))),
         format!("digit:{}", flag(tail.chars().any(ucd::isdigit))),
         format!("after:{}:{}", item.after_origin.as_str(), script(&following)),
     ];
@@ -1453,7 +1517,7 @@ pub fn cyrletter_question(original: &str, alternative: &str, before: &str, trigg
 /// knows each reading; the letter, its case and the next word's origin are each read with the rest. In Russian prose the
 /// letter is a word of it typed in the English layout (`и d документ`); in technical prose a Latin letter is meant as
 /// written (`язык C`, `от a до b`).
-fn cyrletter_evidence(item: &ContextEvidence, direction: &str, features: &FeatureMap, tables: &TermTables) -> Pairs {
+fn cyrletter_evidence(item: &ContextEvidence, direction: &str, features: &FeatureMap, base_len: usize, tables: &TermTables) -> Pairs {
     let previous = pystr::split(&item.field.before).last().copied().unwrap_or("");
     // Signs of code, Latin letters and digits in the word right before it: a Latin letter is named right after them (`x =
     // 2 C`), and a digit two words back said nothing of `если d` (`в 2 1 если d документ`, the owner's typing).
@@ -1469,7 +1533,7 @@ fn cyrletter_evidence(item: &ContextEvidence, direction: &str, features: &Featur
     let mut rest = vec![
         punctuation_boundary(item),
         format!("code:{}", flag(any_in(VARIABLE_CODE_SIGNS, tail))),
-        format!("latin:{}", flag(tail.chars().any(|c| fold_between(c, "a", "z")))),
+        format!("latin:{}", flag(tail.chars().any(fold_latin))),
         format!("digit:{}", flag(tail.chars().any(ucd::isdigit))),
         format!("spell:{}:{}", spelled.0, spelled.1),
     ];
@@ -1488,7 +1552,7 @@ fn cyrletter_evidence(item: &ContextEvidence, direction: &str, features: &Featur
     for head in [&letter, &case, &after] {
         names.extend(rest.iter().map(|name| format!("{head}:{name}")));
     }
-    let mut pairs = prefixed(CYRLETTER_FEATURE_PREFIX, features);
+    let mut pairs = prefixed_n(CYRLETTER_FEATURE_PREFIX, features, base_len);
     pairs.extend(head_pairs(CYRLETTER_FEATURE_PREFIX, &names, &format!(":direction:{direction}")));
     pairs
 }
@@ -1520,7 +1584,7 @@ fn leading_digits(token: &str) -> usize {
 /// it occurs, the script of the word after it and how it was given, and whether the text before holds signs of code or Latin
 /// letters; the sign letter is read with the rest. `пункт 2ю`, `версии 5ю2` and `версии 1ю5ю3` are dots. How many signs the
 /// token holds is no evidence: every frame of the class typed from public text is a dot, whatever the count.
-fn digit_dot_evidence(item: &ContextEvidence, direction: &str, features: &FeatureMap, tables: &TermTables) -> Pairs {
+fn digit_dot_evidence(item: &ContextEvidence, direction: &str, features: &FeatureMap, base_len: usize, tables: &TermTables) -> Pairs {
     let head = leading_digits(&item.original);
     let sign = format!("sign:{}", pystr::slice(&item.original, Some(head.to::<i64>()), Some(head.to::<i64>() + 1)));
     let previous = pystr::split(&item.field.before).last().copied().unwrap_or("");
@@ -1531,13 +1595,13 @@ fn digit_dot_evidence(item: &ContextEvidence, direction: &str, features: &Featur
         format!("after_digits:{}", flag(head + 1 < count(&item.original))),
         format!("after:{}:{}", item.after_origin.as_str(), script(&pystr::casefold(following))),
         format!("code:{}", flag(any_in(VARIABLE_CODE_SIGNS, tail))),
-        format!("latin:{}", flag(tail.chars().any(|c| fold_between(c, "a", "z")))),
+        format!("latin:{}", flag(tail.chars().any(fold_latin))),
     ];
     rest.extend(neighbour_names("previous_word", previous, tables));
     let mut names = vec!["bias".to_string(), sign.clone()];
     names.extend(rest.iter().cloned());
     names.extend(rest.iter().map(|name| format!("{sign}:{name}")));
-    let mut pairs = prefixed(DIGIT_DOT_FEATURE_PREFIX, features);
+    let mut pairs = prefixed_n(DIGIT_DOT_FEATURE_PREFIX, features, base_len);
     pairs.extend(head_pairs(DIGIT_DOT_FEATURE_PREFIX, &names, &format!(":direction:{direction}")));
     pairs
 }
@@ -1566,7 +1630,7 @@ fn one_script_letters(text: &str) -> bool {
 /// the Latin words of Russian technical text and as a Cyrillic one in Russian prose, whether text stands before it, how the
 /// word after it was given and its script, and whether the text before holds signs of code; the sign is read with the rest.
 /// `@Z сейчас` opens a Russian sentence; `@media (max-width` and `@property` open code.
-fn quote_evidence(item: &ContextEvidence, direction: &str, features: &FeatureMap, tables: &TermTables) -> Pairs {
+fn quote_evidence(item: &ContextEvidence, direction: &str, features: &FeatureMap, base_len: usize, tables: &TermTables) -> Pairs {
     let word = pystr::slice(&item.original, Some(1), None);
     let other = pystr::slice(&item.alternative, Some(1), None);
     let (latin, cyrillic) = if word.is_ascii() { (word, other) } else { (other, word) };
@@ -1592,7 +1656,7 @@ fn quote_evidence(item: &ContextEvidence, direction: &str, features: &FeatureMap
     let mut names = vec!["bias".to_string(), sign.clone()];
     names.extend(rest.iter().cloned());
     names.extend(rest.iter().map(|name| format!("{sign}:{name}")));
-    let mut pairs = prefixed(QUOTE_FEATURE_PREFIX, features);
+    let mut pairs = prefixed_n(QUOTE_FEATURE_PREFIX, features, base_len);
     pairs.extend(head_pairs(QUOTE_FEATURE_PREFIX, &names, &format!(":direction:{direction}")));
     pairs
 }
@@ -1628,7 +1692,7 @@ fn letters_of_flag(rest: &str) -> &str {
 /// English prose and among the Latin words of Russian technical text and as a Cyrillic one in Russian prose, how often the
 /// word before the flag occurs, and whether the text before holds signs of code (`VARIABLE_CODE_SIGNS`). A flag follows a
 /// command (`git -v`, `npm i --save`); a Russian word after a dash is rarely typed so.
-fn dash_evidence(item: &ContextEvidence, direction: &str, features: &FeatureMap, tables: &TermTables) -> Pairs {
+fn dash_evidence(item: &ContextEvidence, direction: &str, features: &FeatureMap, base_len: usize, tables: &TermTables) -> Pairs {
     let dashes = count(&item.original) - count(pystr::lstrip_chars(&item.original, "-"));
     let letters = letters_of_flag(pystr::slice(&item.original, Some(dashes.to::<i64>()), None));
     let other = letters_of_flag(pystr::slice(&item.alternative, Some(dashes.to::<i64>()), None));
@@ -1655,7 +1719,7 @@ fn dash_evidence(item: &ContextEvidence, direction: &str, features: &FeatureMap,
     let mut names = vec!["bias".to_string()];
     names.extend(rest.iter().cloned());
     names.extend(rest.iter().map(|name| format!("dashes:{dashes}:{name}")));
-    let mut pairs = prefixed(DASH_FEATURE_PREFIX, features);
+    let mut pairs = prefixed_n(DASH_FEATURE_PREFIX, features, base_len);
     pairs.extend(head_pairs(DASH_FEATURE_PREFIX, &names, &format!(":direction:{direction}")));
     pairs
 }
@@ -1711,7 +1775,7 @@ fn sign_evidence(item: &ContextEvidence, tables: &TermTables) -> Pairs {
         format!("case:{}", if pystr::isupper(&item.original) { "upper" } else { "lower" }),
         format!("previous:{}", term_bucket(&previous, "russian", tables)),
         format!("code:{}", flag(any_in(VARIABLE_CODE_SIGNS, tail))),
-        format!("latin:{}", flag(tail.chars().any(|c| fold_between(c, "a", "z")))),
+        format!("latin:{}", flag(tail.chars().any(fold_latin))),
         format!("digit:{}", flag(tail.chars().any(ucd::isdigit))),
     ];
     let mut names = vec!["bias".to_string(), token.clone(), kind.clone(), letter];
@@ -2574,7 +2638,7 @@ pub fn extract_baseline_features(item: &ContextEvidence) -> FeatureMap {
     let direction = item.source_group;
     let baseline = i32::from(item.baseline_convert);
     let role = item.field.role.as_str();
-    let mut features = FeatureMap::new();
+    let mut features = FeatureMap::with_capacity(256);
     let bound = ACTION_FEATURE_WORD_SCORE_BOUND;
     for (name, value) in [
         ("bias".to_owned(), 1.0),

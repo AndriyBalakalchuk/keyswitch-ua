@@ -1,6 +1,7 @@
 //! The model editor and the fake clock a battery is typed over, and the models one replay shares between its engines.
 
 use ks_cast::To as _;
+use ks_backend::constants::FIELD_CONTEXT_MAX_CHARACTERS;
 use ks_backend::{BackendError, BackendProbe, FieldContext, FieldReader, FieldRole, FocusInfo, InputBackend, RefusalReason, SelectedText, SelectionError, SelectionRefused, Injection, KeyEvent, KeyFilter, KeyListener};
 use ks_config::config::SettingsStore;
 use ks_config::history::HistoryStore;
@@ -15,6 +16,7 @@ use ks_lang::intent_model::{IntentModelStatus, LinearNgramModel};
 use ks_lang::resources::SpellerFactory;
 use ks_lang::{LanguageModel, Resources};
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -26,6 +28,9 @@ const FAKE_CLOCK_START_SECONDS: f64 = 1000.0;
 const SIMULATED_KEY_HOLD_SECONDS: f64 = 0.05;
 const SIMULATED_KEY_RELEASE_GAP_SECONDS: f64 = 0.03;
 const MILLISECONDS_PER_SECOND: f64 = 1000.0;
+/// Window read by `CaretReader` on each side of the caret: strictly wider than `FIELD_CONTEXT_MAX_CHARACTERS` so
+/// `FieldContext::bounded` and word-boundary matching stay bit-exact without cloning the entire accumulated buffer.
+const CARET_READ_WINDOW: usize = FIELD_CONTEXT_MAX_CHARACTERS + 64;
 
 /// The tree that holds the packaged resources and the pinned lexicons: this workspace, or the one `KS_REPLAY_TREE` names.
 pub fn reference_tree() -> PathBuf {
@@ -66,9 +71,41 @@ pub static KEYS: LazyLock<Vec<PhysicalKey>> = LazyLock::new(|| {
     keys
 });
 
+static KEY_OF_CHAR: LazyLock<HashMap<char, usize>> = LazyLock::new(|| {
+    let mut index = HashMap::with_capacity(KEYS.len() * 2);
+    for (position, key) in KEYS.iter().enumerate() {
+        for character in key.characters {
+            index.entry(character).or_insert(position);
+        }
+    }
+    index
+});
+
+static KEY_BY_GROUP: LazyLock<[HashMap<char, usize>; 2]> = LazyLock::new(|| {
+    let mut maps = [HashMap::with_capacity(KEYS.len()), HashMap::with_capacity(KEYS.len())];
+    for (position, key) in KEYS.iter().enumerate() {
+        maps[0].entry(key.characters[0]).or_insert(position);
+        maps[1].entry(key.characters[1]).or_insert(position);
+    }
+    maps
+});
+
 /// `key_of.get(char)`: the first key that types the character in either layout, as its place in `KEYS`.
 pub fn key_of_char(character: char) -> Option<usize> {
-    KEYS.iter().position(|key| key.characters.contains(&character))
+    KEY_OF_CHAR.get(&character).copied()
+}
+
+/// The first key that types `character` in `group` (`0` or `1`).
+pub fn key_for_group(group: usize, character: char) -> Option<&'static PhysicalKey> {
+    KEY_BY_GROUP.get(group).and_then(|map| map.get(&character)).map(|&position| &KEYS[position])
+}
+
+/// Outcome of checking the reopened prefix before the caret against a stream's first word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptAlignment {
+    Matched,
+    Realigned,
+    Mismatch,
 }
 
 struct EditorState {
@@ -80,6 +117,7 @@ struct EditorState {
     enter: Option<KeyEvent>,
     delivered: Option<String>,
     corrections: Vec<Correction>,
+    record_corrections: bool,
     serial: usize,
     failing: bool,
     panicking: bool,
@@ -120,11 +158,16 @@ impl Backend {
     #[must_use]
     pub fn new(application: &str, group: i32, text: Vec<char>) -> Backend {
         let caret = text.len();
-        Backend { state: Mutex::new(EditorState { text, caret, group, window: 1, application: application.to_owned(), enter: None, delivered: None, corrections: Vec::new(), serial: 0, failing: false, panicking: false, swallows: SWALLOWS.load(Ordering::Relaxed), selection: None, own: false, key_window: None, release_fails: false, stall: Duration::ZERO, unconfirmed: false, both_shifts_taken: false }) }
+        Backend { state: Mutex::new(EditorState { text, caret, group, window: 1, application: application.to_owned(), enter: None, delivered: None, corrections: Vec::new(), record_corrections: true, serial: 0, failing: false, panicking: false, swallows: SWALLOWS.load(Ordering::Relaxed), selection: None, own: false, key_window: None, release_fails: false, stall: Duration::ZERO, unconfirmed: false, both_shifts_taken: false }) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, EditorState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Control whether `inject_correction` snapshots the full buffer into `corrections`.
+    pub fn set_record_corrections(&self, record: bool) {
+        self.lock().record_corrections = record;
     }
 
     /// The corrections injected so far.
@@ -139,6 +182,12 @@ impl Backend {
 
     pub fn text(&self) -> Vec<char> {
         self.lock().text.clone()
+    }
+
+    pub fn take_text(&self) -> Vec<char> {
+        let mut state = self.lock();
+        state.caret = 0;
+        std::mem::take(&mut state.text)
     }
 
     pub fn set_text(&self, text: Vec<char>) {
@@ -224,12 +273,96 @@ impl Backend {
         self.lock().text.iter().skip(start).take(stop.saturating_sub(start)).copied().collect()
     }
 
+    /// `text[start:stop]` directly as a `String` without allocating an intermediate `Vec<char>`.
+    pub fn slice_string(&self, start: usize, stop: usize) -> String {
+        self.lock().text.iter().skip(start).take(stop.saturating_sub(start)).copied().collect()
+    }
+
+    /// Length of `text[..caret - kept]` and whether it holds any alphabetic character, without cloning `text`.
+    pub fn before_stats(&self, kept: usize) -> (usize, bool) {
+        let state = self.lock();
+        let end = state.caret.saturating_sub(kept);
+        let has_alpha = state.text[..end].iter().any(|&character| ks_text::ucd::isalpha(character));
+        (end, has_alpha)
+    }
+
+    /// Insert spaces around the caret in place when adjacent letters would merge with a new word; returns whether changed.
+    pub fn separate_around_caret(&self, check_after: bool) -> bool {
+        let mut state = self.lock();
+        let caret = state.caret;
+        let letter_before = caret != 0 && ks_text::ucd::isalpha(state.text[caret - 1]);
+        let letter_after = check_after && caret < state.text.len() && ks_text::ucd::isalpha(state.text[caret]);
+        if !letter_before && !letter_after {
+            return false;
+        }
+        if letter_before && letter_after {
+            state.text.splice(caret..caret, [' ', ' ']);
+            state.caret = caret + 1;
+        } else if letter_before {
+            state.text.insert(caret, ' ');
+            state.caret = caret + 1;
+        } else {
+            state.text.insert(caret, ' ');
+        }
+        true
+    }
+
+    /// Find the caret position nearest the end of `text` with `head` letters before it and `tail` after it.
+    pub fn place_inside_word(&self, head: usize, tail: usize) -> Option<usize> {
+        let state = self.lock();
+        let text = &state.text;
+        for position in (0..=text.len()).rev() {
+            let (before, after) = text.split_at(position);
+            if head != 0 && (before.len() < head || !before[before.len() - head..].iter().all(|&character| ks_text::ucd::isalpha(character))) {
+                continue;
+            }
+            if before.len() > head && ks_text::ucd::isalpha(before[before.len() - head - 1]) {
+                continue;
+            }
+            if tail != 0 && (after.len() < tail || !after[..tail].iter().all(|&character| ks_text::ucd::isalpha(character))) {
+                continue;
+            }
+            if after.len() > tail && ks_text::ucd::isalpha(after[tail]) {
+                continue;
+            }
+            return Some(position);
+        }
+        None
+    }
+
+    /// Verify or realign the `kept` characters before the caret against `first_chars` in place.
+    pub fn realign_kept(&self, kept: usize, first_chars: &[char]) -> KeptAlignment {
+        let mut state = self.lock();
+        let caret = state.caret;
+        if kept > first_chars.len() || caret < kept {
+            return KeptAlignment::Mismatch;
+        }
+        let slice = &mut state.text[caret - kept..caret];
+        let same_keys = slice.iter().zip(first_chars).all(|(&shown, &typed)| {
+            let first = key_of_char(shown);
+            first.is_some() && first == key_of_char(typed)
+        });
+        if !same_keys {
+            return KeptAlignment::Mismatch;
+        }
+        if slice != &first_chars[..kept] {
+            slice.copy_from_slice(&first_chars[..kept]);
+            return KeptAlignment::Realigned;
+        }
+        KeptAlignment::Matched
+    }
+
     pub fn insert_at_caret(&self, inserted: &str) {
         let mut state = self.lock();
         let caret = state.caret;
-        let added: Vec<char> = inserted.chars().collect();
-        state.text.splice(caret..caret, added.iter().copied());
-        state.caret += added.len();
+        if caret == state.text.len() {
+            state.text.extend(inserted.chars());
+            state.caret = state.text.len();
+        } else {
+            let added: Vec<char> = inserted.chars().collect();
+            state.text.splice(caret..caret, added.iter().copied());
+            state.caret += added.len();
+        }
     }
 
     /// `complete_action` delivers this Return while it is watched: the replay reads the text it submits.
@@ -269,9 +402,14 @@ impl Backend {
             }
             _ if !event.character.is_empty() => {
                 let caret = state.caret;
-                let added: Vec<char> = event.character.chars().collect();
-                state.text.splice(caret..caret, added.iter().copied());
-                state.caret += added.len();
+                if caret == state.text.len() {
+                    state.text.extend(event.character.chars());
+                    state.caret = state.text.len();
+                } else {
+                    let added: Vec<char> = event.character.chars().collect();
+                    state.text.splice(caret..caret, added.iter().copied());
+                    state.caret += added.len();
+                }
             }
             _ => {}
         }
@@ -316,7 +454,9 @@ impl InputBackend for Backend {
 
     fn current_group(&self) -> Result<i32, BackendError> {
         let stall = self.lock().stall;
-        std::thread::sleep(stall);
+        if !stall.is_zero() {
+            std::thread::sleep(stall);
+        }
         let state = self.lock();
         if state.failing {
             return Err(BackendError::Failed("the window is gone".to_owned()));
@@ -376,7 +516,9 @@ impl InputBackend for Backend {
 
     fn active_application(&self) -> String {
         let stall = self.lock().stall;
-        std::thread::sleep(stall);
+        if !stall.is_zero() {
+            std::thread::sleep(stall);
+        }
         let (application, panicking) = {
             let state = self.lock();
             (state.application.clone(), state.panicking)
@@ -403,7 +545,12 @@ impl InputBackend for Backend {
         if state.failing {
             return Err(BackendError::Failed("the window is gone".to_owned()));
         }
-        let (initial_text, initial_group, initial_caret): (String, i32, usize) = (state.text.iter().collect(), state.group, state.caret);
+        let record = state.record_corrections;
+        let (initial_text, initial_group, initial_caret) = if record {
+            (state.text.iter().collect(), state.group, state.caret)
+        } else {
+            (String::new(), state.group, state.caret)
+        };
         let word = injection.strokes;
         let count = word.len() + injection.trailing.len() + usize::from(injection.boundary.is_some()) + injection.late.len();
         if state.caret < count {
@@ -416,7 +563,7 @@ impl InputBackend for Backend {
         } else {
             injection.source_group.unwrap_or_else(|| word[0].group)
         };
-        let mut replacement = String::new();
+        let mut replacement = String::with_capacity(count * 2);
         for (index, stroke) in word.iter().enumerate() {
             let group = if index >= word.len() - injection.kept_tail { final_group } else { injection.target_group };
             replacement.push_str(stroke.character_for(group));
@@ -430,23 +577,31 @@ impl InputBackend for Backend {
         for stroke in injection.late {
             replacement.push_str(stroke.character_for(final_group));
         }
-        let added: Vec<char> = replacement.chars().collect();
         let caret = state.caret;
-        state.text.splice(start..caret, added.iter().copied());
-        state.caret = start + added.len();
+        if caret == state.text.len() {
+            state.text.truncate(start);
+            state.text.extend(replacement.chars());
+            state.caret = state.text.len();
+        } else {
+            let added: Vec<char> = replacement.chars().collect();
+            state.text.splice(start..caret, added.iter().copied());
+            state.caret = start + added.len();
+        }
         state.group = final_group;
-        let (event, after, actual_group, caret_after) = (state.serial, state.text.iter().collect(), state.group, state.caret);
-        state.corrections.push(Correction {
-            event,
-            before: initial_text,
-            after,
-            source_group: initial_group,
-            target_group: injection.target_group,
-            actual_group,
-            caret_before: initial_caret,
-            caret_after,
-            kind: injection.mode,
-        });
+        if record {
+            let (event, after, actual_group, caret_after) = (state.serial, state.text.iter().collect(), state.group, state.caret);
+            state.corrections.push(Correction {
+                event,
+                before: initial_text,
+                after,
+                source_group: initial_group,
+                target_group: injection.target_group,
+                actual_group,
+                caret_before: initial_caret,
+                caret_after,
+                kind: injection.mode,
+            });
+        }
         Ok(0)
     }
 
@@ -464,11 +619,17 @@ impl FieldReader for CaretReader {
     fn read(&self, application: &str, _window: i64) -> Option<FieldContext> {
         let state = self.backend.lock();
         let mut field = FieldContext::new(application, "1");
-        field.before = state.text[..state.caret].iter().collect();
-        field.after = state.text[state.caret..].iter().collect();
+        let before_start = state.caret.saturating_sub(CARET_READ_WINDOW);
+        let after_end = state.caret.saturating_add(CARET_READ_WINDOW).min(state.text.len());
+        field.before = state.text[before_start..state.caret].iter().collect();
+        field.after = state.text[state.caret..after_end].iter().collect();
         field.role = FieldRole::Text;
         "uia".clone_into(&mut field.source);
         Some(field)
+    }
+
+    fn sensitive(&self, _application: &str, _window: i64) -> Option<bool> {
+        Some(false)
     }
 
     fn status(&self) -> String {
@@ -636,22 +797,23 @@ pub fn spellers_ready(spellers: &SpellerFactory) -> Result<(), String> {
     }
 }
 
-/// `reference_models(spelling)`: the pinned onboard lexicons plus the packaged supplements, without a spell checker or with
-/// the one `spellers` gives each locale. A speller asked for and not there is an error: the replay would otherwise read as
-/// one without it.
-fn reference_models(resources: &Arc<Resources>, spellers: Option<&SpellerFactory>) -> Result<Vec<Arc<LanguageModel>>, String> {
-    if let Some(spellers) = spellers {
-        spellers_ready(spellers)?;
-    }
-    Ok(LOCALES
-        .iter()
-        .map(|locale| {
-            let words = resources.supplement_words(locale).expect("the packaged supplement");
-            let roots = vec![reference_tree().join("model/intent_v1/sources")];
-            let speller = spellers.map_or_else(LanguageModel::disabled_speller, |spellers| spellers(locale));
-            Arc::new(LanguageModel::load(locale, words.iter(), &roots, speller))
-        })
-        .collect())
+fn reference_models_parallel(resources: &Arc<Resources>, spellers: Option<&SpellerFactory>) -> Vec<Arc<LanguageModel>> {
+    let roots = vec![reference_tree().join("model/intent_v1/sources")];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = LOCALES
+            .iter()
+            .map(|&locale| {
+                let resources = resources.clone();
+                let roots = roots.clone();
+                scope.spawn(move || {
+                    let words = resources.supplement_words(locale).expect("the packaged supplement");
+                    let speller = spellers.map_or_else(LanguageModel::disabled_speller, |spellers| spellers(locale));
+                    Arc::new(LanguageModel::load(locale, words.iter(), &roots, speller))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|handle| handle.join().expect("language model loader did not panic")).collect()
+    })
 }
 
 /// What the Python's patches hand every engine of a replay: one set of models, one context policy going from engine to
@@ -686,21 +848,48 @@ impl Bundle {
         Self::open(debug_log, Some(spellers))
     }
 
-    fn open(debug_log: Option<&Path>, spellers: Option<&SpellerFactory>) -> Result<Bundle, String> {
-        let resources = Resources::new(reference_tree().join("resources"));
-        let models = reference_models(&resources, spellers)?;
-        let (intent_model, intent_model_status) = resources.intent_model();
-        let known = EngineCore::known_of(&models);
-        let context_policy = ContextPolicy::new(&resources, None, known, Some(Arc::new(|| 0.0)));
-        // The index the program gives the installed prefix model (`Resources::prefix_index`), so that the barrier types as
-        // users' program does.
-        let prefix_model = VersionedPrefixModel::default_model(&resources.resource_dir().join("models")).map(Arc::new);
-        let lexicon = prefix_model.as_ref().map_or(PrefixLexicon::Plain, |model| model.prefix_lexicon());
-        let prefix_indexes = models.iter().map(|model| resources.prefix_index(model, lexicon)).collect();
+    fn next_root() -> PathBuf {
         // Each its own: the tests of one program run side by side, and each cleans up after itself.
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!("ks-replay-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&root).expect("a folder for the stores");
+        root
+    }
+
+    fn open(debug_log: Option<&Path>, spellers: Option<&SpellerFactory>) -> Result<Bundle, String> {
+        let resources = Resources::new(reference_tree().join("resources"));
+        if let Some(spellers) = spellers {
+            spellers_ready(spellers)?;
+        }
+        let models_dir = resources.resource_dir().join("models");
+        let (models, intent, context_loaded, prefix_model, protected_tokens, boundary_model) = std::thread::scope(|scope| {
+            let intent_h = scope.spawn(|| resources.intent_model());
+            let context_h = scope.spawn(|| ks_context::context_model::ContextModel::try_load(&models_dir));
+            let prefix_h = scope.spawn(|| VersionedPrefixModel::default_model(&models_dir).map(Arc::new));
+            let protected_h = scope.spawn(|| resources.protected_tokens());
+            let boundary_h = scope.spawn(|| resources.boundary_policy());
+            let models = reference_models_parallel(&resources, spellers);
+            (
+                models,
+                intent_h.join().expect("intent loader did not panic"),
+                context_h.join().expect("context loader did not panic"),
+                prefix_h.join().expect("prefix loader did not panic"),
+                protected_h.join().expect("protected loader did not panic"),
+                boundary_h.join().expect("boundary loader did not panic"),
+            )
+        });
+        let (intent_model, intent_model_status) = intent;
+        let known = EngineCore::known_of(&models);
+        // The index the program gives the installed prefix model (`Resources::prefix_index`), so that the barrier types as
+        // users' program does.
+        let lexicon = prefix_model.as_ref().map_or(PrefixLexicon::Plain, |model| model.prefix_lexicon());
+        let (ortho, prefix_indexes) = std::thread::scope(|scope| {
+            let indexes_h = scope.spawn(|| models.iter().map(|model| resources.prefix_index(model, lexicon)).collect::<Vec<_>>());
+            let ortho = ContextPolicy::load_ortho(&resources, known);
+            (ortho, indexes_h.join().expect("prefix index loader did not panic"))
+        });
+        let context_policy = ContextPolicy::with_models(&resources, None, ortho, context_loaded, Some(Arc::new(|| 0.0)));
+        let root = Self::next_root();
         let debug = debug_log.is_some();
         if let Some(path) = debug_log {
             let _ = std::fs::remove_file(path);
@@ -708,9 +897,9 @@ impl Bundle {
             logsetup::install_handler(&handler);
             logsetup::set_root_level(logsetup::Level::Info);
         }
-        Ok(Bundle {
-            protected_tokens: resources.protected_tokens(),
-            boundary_model: resources.boundary_policy(),
+        let mut bundle = Bundle {
+            protected_tokens,
+            boundary_model,
             intent_model,
             intent_model_status,
             prefix_model,
@@ -721,7 +910,32 @@ impl Bundle {
             resources,
             root,
             debug,
-        })
+        };
+        if bundle.prefix_model.as_ref().is_some_and(|model| model.needs_terms()) {
+            let warm = bundle.session("", 0, Vec::new());
+            bundle.give_back(warm);
+        }
+        Ok(bundle)
+    }
+
+    /// A sibling bundle sharing every loaded model and table for another worker thread.
+    #[must_use]
+    pub fn fork(&self) -> Bundle {
+        let context_policy = self.context_policy.as_ref().expect("one engine at a time").fork(Some(Arc::new(|| 0.0)));
+        Bundle {
+            resources: self.resources.clone(),
+            models: self.models.clone(),
+            intent_model: self.intent_model.clone(),
+            intent_model_status: self.intent_model_status.clone(),
+            protected_tokens: self.protected_tokens.clone(),
+            boundary_model: self.boundary_model.clone(),
+            prefix_model: self.prefix_model.clone(),
+            prefix_indexes: self.prefix_indexes.clone(),
+            prefix_terms: self.prefix_terms.clone(),
+            context_policy: Some(context_policy),
+            root: Self::next_root(),
+            debug: self.debug,
+        }
     }
 
     /// The language models every engine of this replay shares.
@@ -751,9 +965,12 @@ impl Bundle {
     /// builds an engine for every stream. `take_back` returns the policy for the next engine.
     pub fn core_over(&mut self, backend: Arc<dyn InputBackend>, reader: Option<Arc<dyn FieldReader>>, clock: &FakeClock, typos: bool) -> EngineCore {
         let settings = Arc::new(SettingsStore::new(Some(self.root.join("settings.json"))));
-        settings.set("detection.correct_typos", json!(typos), false).expect("in memory");
-        if self.debug {
-            settings.set("diagnostics.technical_logging", json!(true), false).expect("in memory");
+        for (key, value) in [
+            ("detection.correct_typos", typos),
+            ("general.keep_history", typos || self.debug),
+            ("diagnostics.technical_logging", self.debug),
+        ] {
+            settings.set(key, json!(value), false).expect("in memory");
         }
         let mut context_policy = self.context_policy.take().expect("one engine at a time");
         context_policy.stream = InputContext::with_clock(clock.read());

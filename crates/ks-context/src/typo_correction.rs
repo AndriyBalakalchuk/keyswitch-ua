@@ -192,11 +192,71 @@ pub fn keyboard_neighbours(keys: &str) -> Result<HashMap<char, String>, LoadErro
 /// this keeps the lists in half the bytes); `blocks` the offset of each block; `weights` each form's count as
 /// `round(ln(count) * TYPO_COUNT_LOG_SCALE)`. `seen` is a Bloom filter of `seen_bits` bits and `seen_hashes` positions over
 /// the forms too rare to be stored: it may hold a form it was not given, never miss one it was.
+const INVALID_TYPO_CODE: u8 = u8::MAX;
+const TYPO_STACK_CAP: usize = 64;
+
+enum CodeBuf {
+    Stack([u8; TYPO_STACK_CAP], usize),
+    Heap(Vec<u8>),
+}
+
+impl CodeBuf {
+    fn new() -> Self {
+        CodeBuf::Stack([0; TYPO_STACK_CAP], 0)
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            CodeBuf::Stack(buf, len) => &buf[..*len],
+            CodeBuf::Heap(vec) => vec,
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        match self {
+            CodeBuf::Stack(buf, len) if *len < TYPO_STACK_CAP => {
+                buf[*len] = byte;
+                *len += 1;
+            }
+            CodeBuf::Stack(buf, len) => {
+                let mut vec = Vec::with_capacity(*len + 16);
+                vec.extend_from_slice(&buf[..*len]);
+                vec.push(byte);
+                *self = CodeBuf::Heap(vec);
+            }
+            CodeBuf::Heap(vec) => vec.push(byte),
+        }
+    }
+
+    fn truncate(&mut self, new_len: usize) {
+        match self {
+            CodeBuf::Stack(_, len) => *len = (*len).min(new_len),
+            CodeBuf::Heap(vec) => vec.truncate(new_len),
+        }
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        match self {
+            CodeBuf::Stack(buf, len) if *len + bytes.len() <= TYPO_STACK_CAP => {
+                buf[*len..*len + bytes.len()].copy_from_slice(bytes);
+                *len += bytes.len();
+            }
+            CodeBuf::Stack(buf, len) => {
+                let mut vec = Vec::with_capacity(*len + bytes.len() + 16);
+                vec.extend_from_slice(&buf[..*len]);
+                vec.extend_from_slice(bytes);
+                *self = CodeBuf::Heap(vec);
+            }
+            CodeBuf::Heap(vec) => vec.extend_from_slice(bytes),
+        }
+    }
+}
+
 pub struct TypoLexicon {
     pub locale: String,
     pub alphabet: String,
-    /// The letters of `alphabet`, decoded once: every lookup codes its form letter by letter.
-    letters: Vec<char>,
+    /// Direct codepoint-to-byte table built from `alphabet`: every valid character of `TYPO_ALPHABETS` fits below 0x500.
+    fast_lut: Vec<u8>,
     forms: Vec<u8>,
     blocks: Vec<u32>,
     weights: Vec<u8>,
@@ -229,31 +289,28 @@ impl TypoLexicon {
     }
 
     /// The form as stored: one byte per letter, or None when a character cannot be coded.
-    fn coded(&self, form: &str) -> Option<Vec<u8>> {
-        let mut coded = Vec::with_capacity(form.len());
-        for c in form.chars() {
-            match self.letters.iter().position(|&letter| letter == c) {
-                Some(place) => coded.push((place + 1).to::<u8>()),
-                None if c.to::<u32>() < 256 => coded.push((c.to::<u32>()).to::<u8>()),
-                None => return None,
-            }
-        }
-        // `not coded or max(coded) > len(self.alphabet)`
-        if coded.is_empty() || coded.iter().copied().max().is_some_and(|byte| usize::from(byte) > self.letters.len()) {
+    fn coded(&self, form: &str) -> Option<CodeBuf> {
+        if form.is_empty() {
             return None;
+        }
+        let mut coded = CodeBuf::new();
+        for c in form.chars() {
+            let cp = c.to::<usize>();
+            let byte = *self.fast_lut.get(cp)?;
+            if byte == INVALID_TYPO_CODE {
+                return None;
+            }
+            coded.push(byte);
         }
         Some(coded)
     }
 
-    /// The stored count of a lowercase form as its scaled logarithm, or None when it is not stored.
-    #[must_use]
-    pub fn weight(&self, form: &str) -> Option<i64> {
-        let coded = self.coded(form)?;
+    fn weight_coded(&self, coded: &[u8]) -> Option<i64> {
         // The last block whose first form is not above the form: the form is there if anywhere, the forms being sorted.
         let (mut low, mut high) = (0, self.blocks.len());
         while low < high {
             let middle = usize::midpoint(low, high);
-            if self.form_at(self.blocks[middle].to::<usize>()) <= coded.as_slice() {
+            if self.form_at(self.blocks[middle].to::<usize>()) <= coded {
                 low = middle + 1;
             } else {
                 high = middle;
@@ -262,7 +319,7 @@ impl TypoLexicon {
         let block = low.checked_sub(1)?;
         let end = self.blocks.get(block + 1).map_or(self.forms.len(), |next| next.to::<usize>());
         let (mut at, mut index) = (self.blocks[block].to::<usize>(), block * TYPO_BLOCK_FORMS);
-        let mut current: Vec<u8> = Vec::with_capacity(coded.len() + TYPO_BLOCK_FORMS);
+        let mut current = CodeBuf::new();
         while at < end {
             // The first form of the block is stored whole; each other after the count of bytes it keeps of the one before.
             if index > block * TYPO_BLOCK_FORMS {
@@ -272,7 +329,7 @@ impl TypoLexicon {
             let rest = self.form_at(at);
             current.extend_from_slice(rest);
             at += rest.len() + 1;
-            match current.as_slice().cmp(coded.as_slice()) {
+            match current.as_slice().cmp(coded) {
                 std::cmp::Ordering::Equal => return Some(i64::from(self.weights[index])),
                 std::cmp::Ordering::Greater => return None,
                 std::cmp::Ordering::Less => {}
@@ -280,6 +337,13 @@ impl TypoLexicon {
             index += 1;
         }
         None
+    }
+
+    /// The stored count of a lowercase form as its scaled logarithm, or None when it is not stored.
+    #[must_use]
+    pub fn weight(&self, form: &str) -> Option<i64> {
+        let coded = self.coded(form)?;
+        self.weight_coded(coded.as_slice())
     }
 
     /// The stored form that begins at `at`, without its separator.
@@ -291,16 +355,22 @@ impl TypoLexicon {
     /// Whether a lowercase form occurs in the list at all, written with `ё` or with `е`.
     #[must_use]
     pub fn occurs(&self, form: &str) -> bool {
-        let plain: String = form.chars().map(|c| if c == YO { YE } else { c }).collect();
-        self.occurs_spelling(form) || (plain != form && self.occurs_spelling(&plain))
+        if self.occurs_spelling(form) {
+            return true;
+        }
+        if form.contains(YO) {
+            let plain: String = form.chars().map(|c| if c == YO { YE } else { c }).collect();
+            return self.occurs_spelling(&plain);
+        }
+        false
     }
 
     fn occurs_spelling(&self, form: &str) -> bool {
-        if self.weight(form).is_some() {
-            return true;
-        }
-        if self.coded(form).is_none() {
+        let Some(coded) = self.coded(form) else {
             return false;
+        };
+        if self.weight_coded(coded.as_slice()).is_some() {
+            return true;
         }
         occurrence_positions(form, self.seen_bits, self.seen_hashes).all(|position| self.seen[(position / 8).to::<usize>()] & (1 << (position % 8)) != 0)
     }
@@ -359,9 +429,18 @@ impl TypoLexicon {
         let (forms, blocks) = front_coded(&forms, count);
         let version_digest: String = Sha256::digest(&raw).iter().map(|byte| format!("{byte:02x}")).collect();
         let alphabet = header.get("alphabet").and_then(Value::as_str).unwrap_or_default().to_string();
+        let letters: Vec<char> = alphabet.chars().collect();
+        let max_cp = letters.iter().map(|c| c.to::<usize>()).max().unwrap_or(0).max(255);
+        let mut fast_lut = vec![INVALID_TYPO_CODE; max_cp + 1];
+        for cp in 0..=letters.len().min(255) {
+            fast_lut[cp] = cp.to::<u8>();
+        }
+        for (place, &c) in letters.iter().enumerate() {
+            fast_lut[c.to::<usize>()] = (place + 1).to::<u8>();
+        }
         Ok(TypoLexicon {
             locale: locale.to_string(),
-            letters: alphabet.chars().collect(),
+            fast_lut,
             alphabet,
             forms,
             blocks,
@@ -382,7 +461,7 @@ fn front_coded(forms: &[u8], count: usize) -> (Vec<u8>, Vec<u32>) {
     let mut previous: &[u8] = &[];
     let separator = TYPO_FORM_SEPARATOR.to::<u8>();
     for (index, form) in forms.split(|&byte| byte == separator).take(count).enumerate() {
-        if index % TYPO_BLOCK_FORMS == 0 {
+        if index.is_multiple_of(TYPO_BLOCK_FORMS) {
             blocks.push(packed.len().to::<u32>());
             packed.extend_from_slice(form);
         } else {

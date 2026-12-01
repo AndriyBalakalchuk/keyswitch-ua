@@ -29,7 +29,7 @@ fn loaded(name: &str, made: &[Value]) -> Vec<CorpusRow> {
 
 /// An abbreviation Russian technical text uses, whose letters are letters in the other layout too.
 fn abbreviation() -> String {
-    TOOLS.tables.term("cyrillic").words().find(|word| word.chars().count() == 3 && word.chars().all(|letter| "йцукенгшщзфывапролдячсмить".contains(letter))).map(ks_text::pystr::upper).expect("an abbreviation")
+    TOOLS.tables.term("cyrillic").words().find(|word| word.chars().count() == 3 && word.chars().all(|letter| "йцукенгшщзфывапролдячсмить".contains(letter))).as_deref().map(ks_text::pystr::upper).expect("an abbreviation")
 }
 
 /// Words of both languages in each shape `action_rows` tells apart, each after a text and at the start of a field.

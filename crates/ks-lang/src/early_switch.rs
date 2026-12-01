@@ -13,7 +13,7 @@
 use ks_cast::To as _;
 use crate::constants::{DEFAULT_EARLY_SWITCH_MIN_LENGTH, EARLY_SWITCH_MIN_TARGET_COMPLETIONS, EARLY_SWITCH_MIN_TARGET_FREQUENCY, EARLY_SWITCH_DOMINANT_TARGET_FREQUENCY, PREFIX_INDEX_DICTIONARY_MAX_BYTES, PREFIX_INDEX_COMPLETION_SCAN_LIMIT};
 use crate::language_model::{LanguageModel, WordScore};
-use crate::tables::{WordList, WordTable};
+use crate::tables::{CompactWords, WordList, WordTable};
 use ks_text::{ucd, pystr};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -132,10 +132,21 @@ impl PrefixLexicon {
     }
 }
 
+/// Which words a [`PrefixIndex`] searches: the frequencies table alone, those words merged on the fly with disjoint
+/// Hunspell stems, or an explicit caller-supplied word set.
+enum IndexWords {
+    /// Only the keys of `frequencies` (Windows, macOS, or a machine without Hunspell stems).
+    FrequenciesOnly,
+    /// `frequencies` plus stems not already present in `frequencies`, stored front-coded: saves copying the lexicon
+    /// and avoids binary-searching `frequencies` inside the completion scan.
+    ExtraStems(CompactWords),
+    /// An explicit set passed to `PrefixIndex::new`.
+    Explicit(CompactWords),
+}
+
 /// Sorted case-folded words of one language with lexicon frequencies.
 pub struct PrefixIndex {
-    /// `None`: the words are the keys of `frequencies`, as on a machine without Hunspell stems.
-    words: Option<WordList>,
+    words: IndexWords,
     frequencies: Arc<WordTable>,
 }
 
@@ -148,7 +159,8 @@ impl PrefixIndex {
                 list.push(word.as_ref());
             }
         }
-        PrefixIndex { words: Some(list.sorted_unique()), frequencies: frequencies.into() }
+        let sorted = list.sorted_unique();
+        PrefixIndex { words: IndexWords::Explicit(CompactWords::from_sorted(sorted.iter())), frequencies: frequencies.into() }
     }
 
     /// The body of `_cached_index` on the frequencies it found: the words of a lexicon plus the stems of the Hunspell
@@ -156,19 +168,41 @@ impl PrefixIndex {
     #[must_use]
     pub fn from_lexicon(frequencies: Arc<WordTable>, source: &str) -> Self {
         let stems = hunspell_dictionary_path(source).map(|path| dictionary_stems(&path, PREFIX_INDEX_DICTIONARY_MAX_BYTES));
-        match stems {
-            Some(stems) if !stems.is_empty() => PrefixIndex { words: Some(frequencies.words().merged(&stems)), frequencies },
-            _ => PrefixIndex { words: None, frequencies },
-        }
-    }
-
-    fn words(&self) -> &WordList {
-        self.words.as_ref().unwrap_or_else(|| self.frequencies.words())
+        let words = match stems {
+            Some(stems) if !stems.is_empty() => {
+                // Keep only stems absent from `frequencies` so the lexicon is never stored twice.
+                let mut extra = WordList::new();
+                let mut f_cursor = frequencies.words().cursor(0, frequencies.len());
+                for stem in stems.iter() {
+                    while let Some((_, fw)) = f_cursor.peek() {
+                        if fw < stem {
+                            f_cursor.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                    if f_cursor.peek().is_none_or(|(_, fw)| fw != stem) {
+                        extra.push(stem);
+                    }
+                }
+                if extra.is_empty() {
+                    IndexWords::FrequenciesOnly
+                } else {
+                    IndexWords::ExtraStems(CompactWords::from_sorted(extra.iter()))
+                }
+            }
+            _ => IndexWords::FrequenciesOnly,
+        };
+        PrefixIndex { words, frequencies }
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.words().len()
+        match &self.words {
+            IndexWords::FrequenciesOnly => self.frequencies.len(),
+            IndexWords::ExtraStems(extra) => self.frequencies.len() + extra.len(),
+            IndexWords::Explicit(words) => words.len(),
+        }
     }
 
     #[must_use]
@@ -189,18 +223,74 @@ impl PrefixIndex {
         if normalized.is_empty() {
             return PrefixEvidence { completions: 0, maximum_frequency: 0, known: false };
         }
-        let words = self.words();
-        let start = words.lower_bound(&normalized);
-        let stop = words.lower_bound(&format!("{normalized}\u{ffff}"));
-        let last = stop.min(start.saturating_add(limit));
-        let maximum = match &self.words {
-            None => (start..last).map(|index| self.frequencies.value_at(index)).max(),
-            Some(words) => (start..last).map(|index| self.frequencies.get_or_zero(words.get(index))).max(),
-        };
-        PrefixEvidence {
-            completions: (stop - start).to::<i64>(),
-            maximum_frequency: maximum.unwrap_or(0),
-            known: self.frequencies.contains(&normalized) || (start < words.len() && words.get(start) == normalized),
+        let end_key = format!("{normalized}\u{ffff}");
+        match &self.words {
+            IndexWords::FrequenciesOnly => {
+                let words = self.frequencies.words();
+                let start = words.lower_bound(&normalized);
+                let stop = words.lower_bound(&end_key);
+                let last = stop.min(start.saturating_add(limit));
+                let maximum = (start..last).map(|index| self.frequencies.value_at(index)).max();
+                PrefixEvidence {
+                    completions: (stop - start).to::<i64>(),
+                    maximum_frequency: maximum.unwrap_or(0),
+                    known: self.frequencies.contains(&normalized),
+                }
+            }
+            IndexWords::ExtraStems(extra) => {
+                let f_words = self.frequencies.words();
+                let f_start = f_words.lower_bound(&normalized);
+                let f_stop = f_words.lower_bound(&end_key);
+                let s_start = extra.lower_bound(&normalized);
+                let s_stop = extra.lower_bound(&end_key);
+                let completions = (f_stop - f_start) + (s_stop - s_start);
+                let known = self.frequencies.contains(&normalized) || extra.contains(&normalized);
+                let maximum = if s_start == s_stop {
+                    (f_start..f_stop.min(f_start.saturating_add(limit))).map(|index| self.frequencies.value_at(index)).max()
+                } else {
+                    let mut fc = f_words.cursor(f_start, f_stop);
+                    let mut sc = extra.cursor(s_start, s_stop);
+                    let mut taken = 0usize;
+                    let mut best: Option<i64> = None;
+                    while taken < limit {
+                        match (fc.peek(), sc.peek()) {
+                            (Some((fi, fw)), Some((_, sw))) if fw < sw => {
+                                let v = self.frequencies.value_at(fi);
+                                best = Some(best.map_or(v, |m| m.max(v)));
+                                fc.advance();
+                            }
+                            (Some((fi, _)), None) => {
+                                let v = self.frequencies.value_at(fi);
+                                best = Some(best.map_or(v, |m| m.max(v)));
+                                fc.advance();
+                            }
+                            (_, Some(_)) => {
+                                best = Some(best.map_or(0, |m| m.max(0)));
+                                sc.advance();
+                            }
+                            (None, None) => break,
+                        }
+                        taken += 1;
+                    }
+                    best
+                };
+                PrefixEvidence { completions: completions.to::<i64>(), maximum_frequency: maximum.unwrap_or(0), known }
+            }
+            IndexWords::Explicit(words) => {
+                let start = words.lower_bound(&normalized);
+                let stop = words.lower_bound(&end_key);
+                let last = stop.min(start.saturating_add(limit));
+                let mut maximum: Option<i64> = None;
+                words.for_each_range(start, last, |_, word| {
+                    let v = self.frequencies.get_or_zero(word);
+                    maximum = Some(maximum.map_or(v, |m| m.max(v)));
+                });
+                PrefixEvidence {
+                    completions: (stop - start).to::<i64>(),
+                    maximum_frequency: maximum.unwrap_or(0),
+                    known: self.frequencies.contains(&normalized) || words.contains(&normalized),
+                }
+            }
         }
     }
 }

@@ -936,7 +936,7 @@ pub fn fit(request: &FitRequest<'_>, stages: &mut dyn Stages) -> Result<Value, S
     let mut budgets: Vec<(String, usize)> = vec![(KEPT_FEATURE_PREFIX.to_owned(), kept_options.int("maximum_features").to::<usize>())];
     budgets.extend(heads.iter().map(|(prefix, budget)| (prefix.clone(), *budget)));
     budgets.retain(|(prefix, _)| !carried.contains(prefix));
-    let mut names: Vec<String> = if let Some(model) = start { model.weights.names().map(str::to_owned).collect() } else {
+    let mut names: Vec<String> = if let Some(model) = start { model.weights.names().collect() } else {
         let plain: HashMap<String, f64> = masses.iter().filter(|(name, _)| !own.iter().any(|prefix| name.starts_with(prefix))).map(|(name, mass)| (name.clone(), *mass)).collect();
         select_features(&plain, minimum, options.int("maximum_features").to::<usize>())?
     };
@@ -1234,12 +1234,12 @@ fn development_thresholds(options: &Value) -> Result<Vec<f64>, String> {
 /// base: a zero step may leave -0.0 as 0.0.
 fn frozen_weights_kept(model: &ContextModel, mapping: &mut BTreeMap<String, Vec<f64>>) -> Result<(), String> {
     for name in model.weights.names() {
-        let values = model.weights.get(name).expect("a name of the table");
-        let same = mapping.get(name).is_some_and(|row| row.as_slice() == values.as_slice());
+        let values = model.weights.get(&name).expect("a name of the table");
+        let same = mapping.get(&name).is_some_and(|row| row.as_slice() == values.as_slice());
         if !same {
             return Err("a weight of the frozen base moved".to_owned());
         }
-        mapping.insert(name.to_owned(), values.to_vec());
+        mapping.insert(name, values.to_vec());
     }
     Ok(())
 }

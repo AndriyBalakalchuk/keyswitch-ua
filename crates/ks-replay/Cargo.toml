@@ -13,11 +13,11 @@ ks-hunspell.workspace = true
 ks-lang.workspace = true
 ks-context.workspace = true
 ks-engine.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
 
 [dev-dependencies]
-serde.workspace = true
 sha2.workspace = true
 
 [lints]

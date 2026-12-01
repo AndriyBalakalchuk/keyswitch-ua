@@ -100,7 +100,24 @@ impl Resources {
             return Ok(found.clone());
         }
         let words = self.supplement_words(locale)?;
-        Ok(place.get_or_init(|| Arc::new(self.language_model(locale, words.iter()))).clone())
+        Ok(place
+            .get_or_init(|| {
+                let speller = {
+                    let _one_at_a_time = self.opening_speller.lock().expect("the lock is not poisoned");
+                    (self.spellers)(locale)
+                };
+                let (tables, plain) = LanguageModel::load_tables_with_plain(locale, words.iter(), &self.model_roots());
+                let same = plain == tables.frequencies;
+                let model = Arc::new(LanguageModel::new(locale, tables.frequencies, &tables.source, tables.bigrams, speller));
+                let plain_arc = if same { model.frequencies.clone() } else { Arc::new(plain) };
+                let key = (model.locale.clone(), model.source.clone());
+                let mut cached = self.plain_frequencies.lock().expect("the lock is not poisoned");
+                if !cached.iter().any(|entry| entry.0 == key) {
+                    cached.push((key, plain_arc));
+                }
+                model
+            })
+            .clone())
     }
 
     fn model_place(&self, locale: &str) -> Arc<OnceLock<Arc<LanguageModel>>> {

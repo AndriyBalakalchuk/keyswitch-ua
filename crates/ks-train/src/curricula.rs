@@ -144,12 +144,12 @@ fn letters_only_lower(term: &str) -> bool {
 /// `_counted_terms`: Latin words Russian technical text uses at least `minimum` times whose Cyrillic reading is nothing.
 fn counted_terms(tools: &Tools, minimum: u64) -> Vec<String> {
     let mut terms = Vec::new();
-    for term in tools.tables.term("latin").words() {
-        if tools.count("latin", term) < minimum || !letters_only_lower(term) {
-            continue;
+    tools.tables.term("latin").for_each(|term, count| {
+        if count < minimum || !letters_only_lower(term) {
+            return;
         }
         if !(KEPT_NEIGHBOUR_MIN_LETTERS..=KEPT_CONTEXT_WORD_MAX_CHARACTERS).contains(&pystr::len(term)) {
-            continue;
+            return;
         }
         let other = reading(term, 0);
         if tools.plausible_reading(&other, 1)
@@ -157,32 +157,31 @@ fn counted_terms(tools: &Tools, minimum: u64) -> Vec<String> {
             || tools.count("russian", &other) >= UNCOUNTED
             || tools.is_refused(&[term, &other])
         {
-            continue;
+            return;
         }
         terms.push(term.to_owned());
-    }
+    });
     terms
 }
 
 /// `_counted_abbreviations`: Cyrillic tokens Russian technical text uses far more often than their Latin keys.
 fn counted_abbreviations(tools: &Tools, minimum: u64, dominance: f64) -> Vec<String> {
     let mut abbreviations = Vec::new();
-    for token in tools.tables.term("cyrillic").words() {
-        let count = tools.count("cyrillic", token);
+    tools.tables.term("cyrillic").for_each(|token, count| {
         if count < minimum
             || !pystr::isalpha(token)
             || !cyrillic(token)
             || !(KEPT_NEIGHBOUR_MIN_LETTERS..=KEPT_CONTEXT_WORD_MAX_CHARACTERS).contains(&pystr::len(token))
             || tools.plausible_reading(token, 1)
         {
-            continue;
+            return;
         }
         let keys = reading(token, 1);
         if count.to::<f64>() < dominance * tools.count("latin", &keys).to::<f64>() || tools.is_refused(&[token, &keys]) {
-            continue;
+            return;
         }
         abbreviations.push(token.to_owned());
-    }
+    });
     abbreviations
 }
 
@@ -193,16 +192,12 @@ fn term_typed(term: &str) -> String {
 }
 
 fn technical_terms(tools: &Tools, minimum: u64) -> Vec<String> {
-    let mut terms: Vec<String> = tools
-        .tables
-        .term("latin")
-        .words()
-        .filter(|term| {
-            let count = tools.count("latin", term);
-            count >= minimum && count >= tools.count("english", term) && pystr::len(term) > 1 && letters_only_lower(term) && !tools.is_refused(&[term])
-        })
-        .map(str::to_owned)
-        .collect();
+    let mut terms = Vec::new();
+    tools.tables.term("latin").for_each(|term, count| {
+        if count >= minimum && count >= tools.count("english", term) && pystr::len(term) > 1 && letters_only_lower(term) && !tools.is_refused(&[term]) {
+            terms.push(term.to_owned());
+        }
+    });
     terms.sort();
     terms
 }
@@ -218,18 +213,18 @@ pub fn capital_citation_curriculum(tools: &Tools, source_rows: &[CorpusRow], opt
         return (Vec::new(), json!({"words": 0, "words_by_length": {}, "scope": "not used"}));
     }
     let mut candidates: HashMap<usize, Vec<(String, String)>> = HashMap::new();
-    for word in models[1].frequencies.words().iter() {
+    models[1].frequencies.words().for_each(|_, word| {
         let length = pystr::len(word);
         if !budgets.iter().any(|entry| entry.0 == length) || !word.chars().all(|character| ('а'..='я').contains(&character) || character == 'ё') {
-            continue;
+            return;
         }
         let upper = pystr::upper(word);
         let latin = reading(&upper, 1);
         if !capital_citation(tools, &latin, &upper) || tools.is_refused(&[word, &latin]) {
-            continue;
+            return;
         }
         candidates.entry(length).or_default().push((word.to_owned(), latin));
-    }
+    });
     let mut rows = Vec::new();
     let mut chosen = Map::new();
     let mut available = Map::new();
@@ -268,19 +263,19 @@ pub fn english_capital_curriculum(tools: &Tools, source_rows: &[CorpusRow], opti
         return (Vec::new(), json!({"frames": 0, "scope": "not used"}));
     }
     let frequencies = &models[1].frequencies;
-    let mut words: Vec<(&str, i64)> = frequencies.iter().collect();
-    words.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut words: Vec<(String, i64)> = frequencies.iter().collect();
+    words.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut candidates: HashMap<usize, Vec<(String, String)>> = HashMap::new();
     for (word, _) in words {
-        let length = pystr::len(word);
-        if !budgets.iter().any(|entry| entry.0 == length) || !cyrillic(word) {
+        let length = pystr::len(&word);
+        if !budgets.iter().any(|entry| entry.0 == length) || !cyrillic(&word) {
             continue;
         }
-        let latin = reading(&pystr::upper(word), 1);
-        if !pystr::isalpha(&latin) || tools.is_refused(&[word, &latin]) {
+        let latin = reading(&pystr::upper(&word), 1);
+        if !pystr::isalpha(&latin) || tools.is_refused(&[&word, &latin]) {
             continue;
         }
-        candidates.entry(length).or_default().push((word.to_owned(), latin));
+        candidates.entry(length).or_default().push((word, latin));
     }
     let mut rows = Vec::new();
     let (mut chosen, mut available) = (Map::new(), Map::new());
@@ -315,7 +310,8 @@ pub fn english_capital_curriculum(tools: &Tools, source_rows: &[CorpusRow], opti
 
 /// The attested abbreviations of the term table, in order, each with its Latin reading.
 fn abbreviation_forms(tools: &Tools) -> Vec<(String, String)> {
-    let mut forms: Vec<String> = tools.tables.term("cyrillic").words().map(pystr::upper).collect();
+    let mut forms: Vec<String> = Vec::new();
+    tools.tables.term("cyrillic").for_each(|word, _| forms.push(pystr::upper(word)));
     forms.sort();
     let mut result = Vec::new();
     for form in forms {
@@ -434,9 +430,10 @@ pub fn unknown_token_curriculum(tools: &Tools, split: &str, source_rows: &[Corpu
         let field = public_field(application_of(&identifier), clipped(before), "");
         ActionRow::new(identifier, typed, group, field, trigger, action, "unknown_token", boundary).weighing(weight)
     };
-    let mut terms: Vec<&str> = tools.tables.term("latin").words().collect();
+    let mut terms: Vec<String> = tools.tables.term("latin").words().collect();
     terms.sort_unstable();
-    for term in terms {
+    for term in &terms {
+        let term = term.as_str();
         let unique = term.chars().collect::<BTreeSet<_>>().len();
         let length = pystr::len(term);
         if tools.count("latin", term) < minimum
@@ -560,18 +557,17 @@ pub fn joined_token_curriculum(tools: &Tools, split: &str, source_rows: &[Corpus
     let [english, russian] = natural_mixed_contexts(source_rows);
     let contexts = [ContextRing::new(english), ContextRing::new(russian)];
     for (group, alphabet) in [(1_i64, "russian"), (0, "english")] {
-        let mut words: Vec<&str> = tools
-            .tables
-            .term(alphabet)
-            .words()
-            .filter(|word| {
-                let length = pystr::len(word);
-                tools.count(alphabet, word) >= minimum
-                    && (JOINED_REPEAT_MIN_LETTERS..=JOINED_REPEAT_MAX_LETTERS).contains(&length)
-                    && pystr::isalpha(word)
-                    && if group == 1 { cyrillic(word) && !word.chars().any(|letter| UNKNOWN_HEAD_SIGN_KEY_LETTERS.contains(&letter)) } else { pystr::isascii(word) }
-            })
-            .collect();
+        let mut words: Vec<String> = Vec::new();
+        tools.tables.term(alphabet).for_each(|word, count| {
+            let length = pystr::len(word);
+            if count >= minimum
+                && (JOINED_REPEAT_MIN_LETTERS..=JOINED_REPEAT_MAX_LETTERS).contains(&length)
+                && pystr::isalpha(word)
+                && if group == 1 { cyrillic(word) && !word.chars().any(|letter| UNKNOWN_HEAD_SIGN_KEY_LETTERS.contains(&letter)) } else { pystr::isascii(word) }
+            {
+                words.push(word.to_owned());
+            }
+        });
         words.sort_by_cached_key(|word| hex_digest(&format!("joined-repeat:{alphabet}:{word}")));
         let ring = &contexts[group.to::<usize>()];
         // The first `repeat_words` words in hash order, of both splits: each split frames its share of them.
@@ -604,15 +600,14 @@ pub fn joined_token_curriculum(tools: &Tools, split: &str, source_rows: &[Corpus
 
 /// `revisit_followers`: the most frequent short words of Russian prose, after which a term is asked again.
 fn revisit_followers(tools: &Tools) -> Vec<String> {
-    let mut words: Vec<(i64, &str)> = tools
-        .tables
-        .term("russian")
-        .words()
-        .filter(|word| pystr::len(word) <= TERM_REVISIT_FOLLOWER_MAX_LETTERS && pystr::isalpha(word))
-        .map(|word| (-tools.count("russian", word).to::<i64>(), word))
-        .collect();
+    let mut words: Vec<(i64, String)> = Vec::new();
+    tools.tables.term("russian").for_each(|word, count| {
+        if pystr::len(word) <= TERM_REVISIT_FOLLOWER_MAX_LETTERS && pystr::isalpha(word) {
+            words.push((-count.to::<i64>(), word.to_owned()));
+        }
+    });
     words.sort_unstable();
-    words.into_iter().take(TERM_REVISIT_FOLLOWERS).map(|entry| entry.1.to_owned()).collect()
+    words.into_iter().take(TERM_REVISIT_FOLLOWERS).map(|entry| entry.1).collect()
 }
 
 fn planned_or_field(typed: &str) -> AfterOrigin {
@@ -648,10 +643,11 @@ pub fn term_curriculum(tools: &Tools, split: &str, source_rows: &[CorpusRow], op
         row.revisit = true;
         row
     };
-    let mut terms: Vec<&str> = tools.tables.term("latin").words().collect();
+    let mut terms: Vec<String> = tools.tables.term("latin").words().collect();
     terms.sort_unstable();
     let signs: Vec<char> = reading(TERM_HEAD_TRAILING_SIGNS, 0).chars().collect();
-    for term in terms {
+    for term in &terms {
+        let term = term.as_str();
         if !letters_only_lower(term) {
             continue;
         }
@@ -755,9 +751,10 @@ pub fn first_curriculum(tools: &Tools, split: &str, options: &Value) -> Curricul
     let followers = revisit_followers(tools);
     let mut rows = Vec::new();
     let mut counts = Counts::default();
-    let mut terms: Vec<&str> = tools.tables.term("latin").words().collect();
+    let mut terms: Vec<String> = tools.tables.term("latin").words().collect();
     terms.sort_unstable();
-    for term in terms {
+    for term in &terms {
+        let term = term.as_str();
         if !letters_only_lower(term) {
             continue;
         }
@@ -805,18 +802,20 @@ pub fn brief_curriculum(tools: &Tools, split: &str, options: &Value) -> Curricul
     let held_out = options.held_out();
     let brief_length = |word: &str| BRIEF_HEAD_LETTERS.contains(&pystr::len(word));
     let mut tokens: BTreeMap<String, String> = BTreeMap::new();
-    for word in tools.tables.term("russian").words() {
-        let keys = reading(word, 1);
-        if tools.count("russian", word) >= minimum && brief_length(word) && pystr::isalpha(&keys) {
-            tokens.insert(pystr::casefold(&keys), word.to_owned());
-        }
-    }
-    for alphabet in ["english", "latin"] {
-        for word in tools.tables.term(alphabet).words() {
-            if tools.count(alphabet, word) >= minimum && brief_length(word) && letters_only_lower(word) {
-                tokens.entry(word.to_owned()).or_insert_with(|| reading(word, 0));
+    tools.tables.term("russian").for_each(|word, count| {
+        if count >= minimum && brief_length(word) {
+            let keys = reading(word, 1);
+            if pystr::isalpha(&keys) {
+                tokens.insert(pystr::casefold(&keys), word.to_owned());
             }
         }
+    });
+    for alphabet in ["english", "latin"] {
+        tools.tables.term(alphabet).for_each(|word, count| {
+            if count >= minimum && brief_length(word) && letters_only_lower(word) {
+                tokens.entry(word.to_owned()).or_insert_with(|| reading(word, 0));
+            }
+        });
     }
     let mut rows = Vec::new();
     let mut counts = Counts::default();
@@ -929,9 +928,9 @@ pub fn kept_neighbour_curriculum(tools: &Tools, source_rows: &[CorpusRow], optio
     let abbreviations = counted_abbreviations(tools, options.int("minimum_abbreviation_count").to::<u64>(), options.float("abbreviation_dominance"));
     let chosen_abbreviations = inserted(&ranked(abbreviations.clone(), "abbreviation"), abbreviation_frames, "abbreviation", &|token| token.to_owned(), Keep);
     let mut misspelt: BTreeSet<String> = BTreeSet::new();
-    for word in models[1].frequencies.words().iter() {
+    models[1].frequencies.words().for_each(|_, word| {
         if !cyrillic(word) || tools.is_refused(&[word]) {
-            continue;
+            return;
         }
         for variant in typo_variants(word, &format!("kept-typo:{word}")) {
             if !(KEPT_NEIGHBOUR_MIN_LETTERS..=KEPT_CONTEXT_WORD_MAX_CHARACTERS).contains(&pystr::len(&variant))
@@ -945,7 +944,7 @@ pub fn kept_neighbour_curriculum(tools: &Tools, source_rows: &[CorpusRow], optio
             }
             misspelt.insert(variant);
         }
-    }
+    });
     let misspelt_count = misspelt.len();
     let chosen_misspelt = inserted(&ranked(misspelt.into_iter().collect(), "typo"), typo_frames, "typo", &|word| word.to_owned(), Keep);
     let frames = rows.len();
@@ -1322,7 +1321,12 @@ pub fn feel_curriculum(tools: &Tools, split: &str, source_rows: &[CorpusRow], op
             words.push((word, group, "real"));
         }
         let (vowels, letters, table) = if group == 1 { (FEEL_RUSSIAN_VOWELS, FEEL_RUSSIAN_LETTERS, "russian") } else { (FEEL_ENGLISH_VOWELS, FEEL_ENGLISH_LETTERS, "english") };
-        let mut bases: Vec<&str> = tools.tables.term(table).words().filter(|word| FEEL_BASE_LETTERS.contains(&pystr::len(word)) && word.chars().all(|letter| letters.contains(letter)) && share_of(&format!("feel:{word}"), FEEL_SPLIT_MODULUS) == split).collect();
+        let mut bases: Vec<String> = Vec::new();
+        tools.tables.term(table).for_each(|word, _| {
+            if FEEL_BASE_LETTERS.contains(&pystr::len(word)) && word.chars().all(|letter| letters.contains(letter)) && share_of(&format!("feel:{word}"), FEEL_SPLIT_MODULUS) == split {
+                bases.push(word.to_owned());
+            }
+        });
         bases.sort_unstable();
         let mut made = 0;
         for attempt in 0..made_up * FEEL_ATTEMPTS_PER_WORD {
@@ -1330,8 +1334,8 @@ pub fn feel_curriculum(tools: &Tools, split: &str, source_rows: &[CorpusRow], op
                 break;
             }
             let stem = format!("feel:{split}:{language}:{attempt}");
-            let first = bases[variant_choice(&stem, "first", bases.len())];
-            let second = bases[variant_choice(&stem, "second", bases.len())];
+            let first = bases[variant_choice(&stem, "first", bases.len())].as_str();
+            let second = bases[variant_choice(&stem, "second", bases.len())].as_str();
             // A word joined to itself is that word, which the tables count.
             let Some(word) = feel_word(first, second, attempt % 2, &stem, vowels, letters).filter(|word| FEEL_WORD_LETTERS.contains(&pystr::len(word))) else { continue };
             let other = reading(&word, group);

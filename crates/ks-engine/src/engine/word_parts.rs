@@ -704,7 +704,7 @@ impl EngineCore {
             };
             let table = self.term_frequency()?;
             let table = table.term(prose);
-            let met: u64 = table.words().filter(|word| word.starts_with(start.as_str())).map(|word| table.count(word)).sum();
+            let met = table.prefix_count_sum(&start);
             if met < PAUSE_WORD_START_PROSE_MIN_COUNT {
                 return Ok(false);
             }

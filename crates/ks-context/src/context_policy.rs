@@ -316,16 +316,55 @@ pub fn ortho_judgement(ortho: &OrthoModel, original: &str, alternative: &str, so
 /// `gitkeys`, `cdfhlfx` for `cdfhflx`).
 #[must_use]
 pub fn one_edit_from_identifier(token: &str, lexicon: &IdentifierLexicon) -> bool {
-    let word: Vec<char> = token.chars().map(|letter| letter.to_ascii_lowercase()).collect();
-    if word.len() < CONTEXT_TYPO_MIN_CHARACTERS || !word.iter().all(char::is_ascii_lowercase) || lexicon.contains(token) {
+    let word = token.to_ascii_lowercase();
+    if word.len() < CONTEXT_TYPO_MIN_CHARACTERS || !word.bytes().all(|b| b.is_ascii_lowercase()) || lexicon.contains(token) {
         return false;
     }
-    let known = |candidate: &[char]| lexicon.contains(&candidate.iter().collect::<String>());
-    let inserted = (0..=word.len()).any(|place| ('a'..='z').any(|letter| known(&[&word[..place], &[letter], &word[place..]].concat())));
-    let removed = (0..word.len()).any(|place| known(&[&word[..place], &word[place + 1..]].concat()));
-    let replaced = (0..word.len()).any(|place| ('a'..='z').any(|letter| known(&[&word[..place], &[letter], &word[place + 1..]].concat())));
-    let swapped = (1..word.len()).any(|place| known(&[&word[..place - 1], &[word[place], word[place - 1]], &word[place + 1..]].concat()));
-    inserted || removed || replaced || swapped
+    let bytes = word.as_bytes();
+    let mut candidate = String::with_capacity(word.len() + 1);
+    for place in 0..=word.len() {
+        let head = word.get(..place).unwrap_or_default();
+        let tail = word.get(place..).unwrap_or_default();
+        for letter in 'a'..='z' {
+            candidate.clear();
+            candidate.push_str(head);
+            candidate.push(letter);
+            candidate.push_str(tail);
+            if lexicon.contains(&candidate) {
+                return true;
+            }
+        }
+    }
+    for place in 0..word.len() {
+        let head = word.get(..place).unwrap_or_default();
+        let tail = word.get(place + 1..).unwrap_or_default();
+        candidate.clear();
+        candidate.push_str(head);
+        candidate.push_str(tail);
+        if lexicon.contains(&candidate) {
+            return true;
+        }
+        for letter in 'a'..='z' {
+            candidate.clear();
+            candidate.push_str(head);
+            candidate.push(letter);
+            candidate.push_str(tail);
+            if lexicon.contains(&candidate) {
+                return true;
+            }
+        }
+    }
+    for place in 1..word.len() {
+        candidate.clear();
+        candidate.push_str(word.get(..place - 1).unwrap_or_default());
+        candidate.push(char::from(bytes[place]));
+        candidate.push(char::from(bytes[place - 1]));
+        candidate.push_str(word.get(place + 1..).unwrap_or_default());
+        if lexicon.contains(&candidate) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Build the same lexical and optional orthotactic evidence for any caller. `shared` is the packaged identifier lexicon
@@ -459,6 +498,20 @@ impl ContextPolicy {
             }
         }
         ContextPolicy { stream, model, status, ortho, ortho_status, reader, identifiers }
+    }
+
+    /// A sibling policy sharing the loaded models and tables, with a fresh input stream and no reader.
+    #[must_use]
+    pub fn fork(&self, clock: Option<Clock>) -> Self {
+        ContextPolicy {
+            stream: clock.map_or_else(InputContext::new, InputContext::with_clock),
+            model: self.model.clone(),
+            status: self.status.clone(),
+            ortho: self.ortho.clone(),
+            ortho_status: self.ortho_status.clone(),
+            reader: None,
+            identifiers: self.identifiers.clone(),
+        }
     }
 
     /// `shared_identifiers()`.

@@ -119,6 +119,8 @@ pub struct Replayer {
     prefix_terms: Option<Arc<PrefixTerms>>,
     context_policy: Option<ContextPolicy>,
     recording: Option<Arc<Mutex<Recording>>>,
+    default_settings: Arc<SettingsStore>,
+    early_off_settings: Arc<SettingsStore>,
     folder: PathBuf,
 }
 
@@ -129,7 +131,11 @@ pub struct Replayer {
 pub fn mode_settings(path: PathBuf, mode: Mode) -> Arc<SettingsStore> {
     let settings = Arc::new(SettingsStore::new(Some(path)));
     // The sequences measure the layout decision; the typo correction is measured apart.
-    let mut changes = vec![("detection.correct_typos", json!(false)), ("detection.pause_delay_seconds", json!(SEQUENCE_PROTOCOL_PAUSE_DELAY_SECONDS))];
+    let mut changes = vec![
+        ("detection.correct_typos", json!(false)),
+        ("detection.pause_delay_seconds", json!(SEQUENCE_PROTOCOL_PAUSE_DELAY_SECONDS)),
+        ("general.keep_history", json!(false)),
+    ];
     match mode {
         Mode::Default => changes.push(("detection.early_switch", json!(true))),
         Mode::EarlyOff => changes.extend([
@@ -139,7 +145,6 @@ pub fn mode_settings(path: PathBuf, mode: Mode) -> Arc<SettingsStore> {
             ("detection.early_switch", json!(false)),
             ("detection.respect_manual_layout", json!(false)),
             ("detection.learning", json!(false)),
-            ("general.keep_history", json!(false)),
             ("diagnostics.technical_logging", json!(false)),
         ]),
     }
@@ -172,6 +177,8 @@ impl Replayer {
         let mut context_policy = ContextPolicy::with_ortho(resources, None, shared, None);
         context_policy.model = Some(model);
         std::fs::create_dir_all(&folder).expect("a folder for the stores");
+        let default_settings = mode_settings(folder.join("settings.json"), Mode::Default);
+        let early_off_settings = mode_settings(folder.join("settings.json"), Mode::EarlyOff);
         Replayer {
             resource_dir: resources.resource_dir().to_path_buf(),
             models: models.clone(),
@@ -184,6 +191,8 @@ impl Replayer {
             prefix_terms: None,
             context_policy: Some(context_policy),
             recording: None,
+            default_settings,
+            early_off_settings,
             folder,
         }
     }
@@ -219,7 +228,10 @@ impl Replayer {
     /// `replay`.
     pub fn replay(&mut self, plan: &Plan, mode: Mode) -> Outcome {
         assert!(plan.unsupported.is_empty(), "unsupported physical sequence cannot be replayed");
-        let settings = mode_settings(self.folder.join("settings.json"), mode);
+        let settings = match mode {
+            Mode::Default => self.default_settings.clone(),
+            Mode::EarlyOff => self.early_off_settings.clone(),
+        };
         let backend = Arc::new(Backend::new("TestEditor", plan.initial_group, Vec::new()));
         let clock = FakeClock::new();
         let mut context_policy = self.context_policy.take().expect("one engine at a time");

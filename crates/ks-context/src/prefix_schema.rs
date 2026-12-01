@@ -13,10 +13,10 @@ use crate::constants::{
     PREFIX_TAIL_MAX_LENGTH_BUCKET, PREFIX_TERM_COUNT_LOG_DIVISOR, TERMS_PREFIX_FEATURE_VERSION, PREFIX_ORTHO_MEAN_BOUND_NATS, PREFIX_ORTHO_STEP_NATS, PREFIX_ORTHO_SUM_BOUND_NATS,
     PREFIX_ORTHO_WORST_BOUND_NATS, SUPPLEMENTED_PREFIX_FEATURE_VERSION,
 };
-use ks_lang::early_switch::PrefixLexicon;
+use ks_lang::early_switch::{PrefixEvidence, PrefixLexicon};
 use crate::context_model::{first_greatest, ContextAction, ContextPrediction, ACTIONS};
 use crate::flat_table::load_artifact;
-use crate::prefix_model::{actions_match, features, finish_load, weight_spec, PrefixInput, PrefixModel, PrefixSide, ARTIFACT_FILE, PREFIX_FEATURE_VERSION};
+use crate::prefix_model::{actions_match, features_with_evidence, finish_load, weight_spec, PrefixInput, PrefixModel, PrefixSide, ARTIFACT_FILE, PREFIX_FEATURE_VERSION};
 use crate::prefix_terms::{PrefixTerms, TermEvidence};
 use ks_lang::LoadError;
 use ks_lang::ortho_model::{BOS, Channel, OrthoModel};
@@ -57,18 +57,24 @@ pub fn features_with_ortho(item: &PrefixInput, sides: [&PrefixSide<'_>; 2], feat
 
 /// The features of any schema, with what schemas three and four read; each refuses without its readers.
 pub fn features_with_readers(item: &PrefixInput, sides: [&PrefixSide<'_>; 2], feature_version: i64, readers: PrefixReaders<'_>) -> Result<indexmap::IndexMap<String, f64>, LoadError> {
+    features_with_readers_and_evidence(item, sides, feature_version, readers, [None, None])
+}
+
+fn features_with_readers_and_evidence(
+    item: &PrefixInput, sides: [&PrefixSide<'_>; 2], feature_version: i64, readers: PrefixReaders<'_>, evidence: [Option<PrefixEvidence>; 2],
+) -> Result<indexmap::IndexMap<String, f64>, LoadError> {
     if feature_version == ORTHO_PREFIX_FEATURE_VERSION.to::<i64>() || feature_version == TERMS_PREFIX_FEATURE_VERSION.to::<i64>() {
         let ortho = readers.ortho.ok_or_else(|| LoadError::value("prefix schemas three and four need the orthotactic model"))?;
         if feature_version == ORTHO_PREFIX_FEATURE_VERSION.to::<i64>() {
-            return Ok(schema_three(item, sides, ortho));
+            return Ok(schema_three_inner(item, sides, ortho, evidence).0);
         }
         let terms = readers.terms.ok_or_else(|| LoadError::value("prefix schema four needs the term lists"))?;
-        return Ok(schema_four(item, sides, ortho, [readers.typed_terms.unwrap_or(terms), terms]));
+        return Ok(schema_four(item, sides, ortho, [readers.typed_terms.unwrap_or(terms), terms], evidence));
     }
     if feature_version != 1 && feature_version != CURRENT_PREFIX_FEATURE_VERSION.to::<i64>() {
         return Err(LoadError::value("unsupported prefix features"));
     }
-    let mut result = features(item, sides);
+    let mut result = features_with_evidence(item, sides, evidence);
     if feature_version == 1 {
         return Ok(result);
     }
@@ -123,8 +129,10 @@ fn bounded(value: f64, bound: f64) -> f64 {
 /// rare word or a name typed in the wrong layout from a word typed as meant when no lexicon holds either reading:
 /// how much better the other layout's language explains the keys than the typed one's, summed, per key and at the
 /// worst key of each reading, by length.
-fn schema_three(item: &PrefixInput, sides: [&PrefixSide<'_>; 2], ortho: &OrthoModel) -> indexmap::IndexMap<String, f64> {
-    let mut result = features(item, sides);
+fn schema_three_inner(
+    item: &PrefixInput, sides: [&PrefixSide<'_>; 2], ortho: &OrthoModel, evidence: [Option<PrefixEvidence>; 2],
+) -> (indexmap::IndexMap<String, f64>, Vec<f64>, Vec<f64>) {
+    let mut result = features_with_evidence(item, sides, evidence);
     result.retain(|name, _| !name.starts_with("app:") && !name.starts_with("before:word:"));
     let normalized = ks_text::normalize::nfc(pystr::slice(&item.original, None, Some(PREFIX_MAX_CHARACTERS.to::<i64>())));
     let observed: Vec<char> = std::iter::once('^').chain(pystr::casefold(&normalized).chars()).collect();
@@ -142,7 +150,7 @@ fn schema_three(item: &PrefixInput, sides: [&PrefixSide<'_>; 2], ortho: &OrthoMo
     let (typed, other) = (prefix_conditionals(typed, &keys), prefix_conditionals(other, &keys));
     let count = typed.len();
     if count == 0 {
-        return result;
+        return (result, typed, other);
     }
     let bucket = PREFIX_ORTHO_LENGTH_BUCKETS.iter().rev().find(|bound| count >= **bound).copied().unwrap_or(PREFIX_ORTHO_LENGTH_BUCKETS[0]);
     let difference = ks_lang::pysum::py_sum(other.iter().copied()) - ks_lang::pysum::py_sum(typed.iter().copied());
@@ -153,7 +161,7 @@ fn schema_three(item: &PrefixInput, sides: [&PrefixSide<'_>; 2], ortho: &OrthoMo
     result.insert(format!("ortho:step:{bucket}:{}", step.to::<i64>()), 1.0);
     result.insert("ortho:worst_typed".to_owned(), bounded(worst(&typed), PREFIX_ORTHO_WORST_BOUND_NATS));
     result.insert("ortho:worst_other".to_owned(), bounded(worst(&other), PREFIX_ORTHO_WORST_BOUND_NATS));
-    result
+    (result, typed, other)
 }
 
 /// The step of a mean log-probability per key, counted down from zero and bounded.
@@ -185,8 +193,10 @@ fn term_features(result: &mut indexmap::IndexMap<String, f64>, name: &str, kind:
 /// abbreviation (`vgcfgb`, `мпсапи`) reads badly both ways, where a word typed in the wrong layout reads well the other
 /// way. And the longest whole word or term the typed keys start with, with what follows it: `verify|csrf`, `git|rfgrep`.
 /// `terms` are the lists of the reading as typed (its head and tail as well) and of the other reading.
-fn schema_four(item: &PrefixInput, sides: [&PrefixSide<'_>; 2], ortho: &OrthoModel, terms: [&PrefixTerms; 2]) -> indexmap::IndexMap<String, f64> {
-    let mut result = schema_three(item, sides, ortho);
+fn schema_four(
+    item: &PrefixInput, sides: [&PrefixSide<'_>; 2], ortho: &OrthoModel, terms: [&PrefixTerms; 2], evidence: [Option<PrefixEvidence>; 2],
+) -> indexmap::IndexMap<String, f64> {
+    let (mut result, typed, other) = schema_three_inner(item, sides, ortho, evidence);
     let other_group = 1 - item.source_group;
     let [typed_terms, other_terms] = terms;
     for (name, text, group, lists) in [("typed", &item.original, item.source_group, typed_terms), ("other", &item.alternative, other_group, other_terms)] {
@@ -194,9 +204,6 @@ fn schema_four(item: &PrefixInput, sides: [&PrefixSide<'_>; 2], ortho: &OrthoMod
         term_features(&mut result, name, "exact", found.exact);
         term_features(&mut result, name, "begins", found.begins);
     }
-    let keys = pystr::casefold(&ks_text::normalize::nfc(if item.source_group == 0 { &item.original } else { &item.alternative }));
-    let (typed_channel, other_channel) = if item.source_group == 0 { (&ortho.channels.en, &ortho.channels.ru) } else { (&ortho.channels.ru, &ortho.channels.en) };
-    let (typed, other) = (prefix_conditionals(typed_channel, &keys), prefix_conditionals(other_channel, &keys));
     if !typed.is_empty() {
         let count = typed.len();
         let bucket = PREFIX_ORTHO_LENGTH_BUCKETS.iter().rev().find(|bound| count >= **bound).copied().unwrap_or(PREFIX_ORTHO_LENGTH_BUCKETS[0]);
@@ -211,24 +218,25 @@ fn schema_four(item: &PrefixInput, sides: [&PrefixSide<'_>; 2], ortho: &OrthoMod
     }
     // The longest whole word of the typed layout's lexicon, or term, the typed keys begin with, shorter than the keys.
     let typed_text = pystr::casefold(&item.original);
-    let letters: Vec<char> = typed_text.chars().collect();
+    let offsets: Vec<usize> = typed_text.char_indices().map(|(offset, _)| offset).collect();
+    let char_count = offsets.len();
     let side = sides[usize::from(item.source_group == 1)];
-    let head = (PREFIX_HEAD_MIN_CHARACTERS..letters.len()).rev().find_map(|length| {
-        let head: String = letters[..length].iter().collect();
-        if side.model.frequencies.contains(&head) {
+    let head = (PREFIX_HEAD_MIN_CHARACTERS..char_count).rev().find_map(|length| {
+        let head = typed_text.get(..offsets[length]).unwrap_or_default();
+        if side.model.frequencies.contains(head) {
             Some(("word", length))
         } else {
-            typed_terms.lookup(&head, item.source_group).exact.map(|_| ("term", length))
+            typed_terms.lookup(head, item.source_group).exact.map(|_| ("term", length))
         }
     });
     if let Some((kind, length)) = head {
-        let tail: String = letters[length..].iter().collect();
+        let tail = typed_text.get(offsets[length]..).unwrap_or_default();
         result.insert(format!("head:{kind}:{}", length.min(PREFIX_HEAD_MAX_LENGTH_BUCKET)), 1.0);
-        result.insert(format!("head:tail:{}", (letters.len() - length).min(PREFIX_TAIL_MAX_LENGTH_BUCKET)), 1.0);
-        if side.index.completions(&tail).completions > 0 {
+        result.insert(format!("head:tail:{}", (char_count - length).min(PREFIX_TAIL_MAX_LENGTH_BUCKET)), 1.0);
+        if side.index.completions(tail).completions > 0 {
             result.insert("head:tail_continues".to_owned(), 1.0);
         }
-        let found = typed_terms.lookup(&tail, item.source_group);
+        let found = typed_terms.lookup(tail, item.source_group);
         if found.exact.is_some() || found.begins.is_some() {
             result.insert("head:tail_term".to_owned(), 1.0);
         }
@@ -263,7 +271,14 @@ impl VersionedPrefixModel {
     /// The prediction with what schemas three and four read. A model with a threshold for each direction converts at the
     /// threshold of the direction the keys were typed in.
     pub fn predict_with_readers(&self, item: &PrefixInput, sides: [&PrefixSide<'_>; 2], readers: PrefixReaders<'_>) -> Result<ContextPrediction, LoadError> {
-        let mut prediction = self.model.predict_features(&features_with_readers(item, sides, self.feature_version, readers)?);
+        self.predict_with_evidence(item, sides, readers, [None, None])
+    }
+
+    /// Like [`Self::predict_with_readers`], reusing any `[source, target]` prefix evidence already computed.
+    pub fn predict_with_evidence(
+        &self, item: &PrefixInput, sides: [&PrefixSide<'_>; 2], readers: PrefixReaders<'_>, evidence: [Option<PrefixEvidence>; 2],
+    ) -> Result<ContextPrediction, LoadError> {
+        let mut prediction = self.model.predict_features(&features_with_readers_and_evidence(item, sides, self.feature_version, readers, evidence)?);
         if self.thresholds.is_some() && ACTIONS[first_greatest(&prediction.probabilities)] == ContextAction::Convert {
             prediction.action = if prediction.probability >= self.threshold_for(item.source_group) { ContextAction::Convert } else { ContextAction::Wait };
         }

@@ -688,14 +688,29 @@ impl OrthoModel {
     /// it first needs them, as the Python loads the packaged list and the engine's dictionaries; without `resources`
     /// too nothing is known.
     pub fn load(path: &Path, identifier: Option<Identifier>, known: Option<KnownWord>, resources: Option<Arc<Resources>>) -> Result<OrthoModel, LoadError> {
-        let content = read_limited(path, ORTHO_ARTIFACT_MAX_BYTES)?;
-        if content.len() > ORTHO_ARTIFACT_MAX_BYTES {
+        use std::io::{BufRead as _, BufReader};
+        let file = std::fs::File::open(path).map_err(|error| LoadError::os(&error, path))?;
+        let length = file.metadata().map_err(|error| LoadError::os(&error, path))?.len();
+        if length > ORTHO_ARTIFACT_MAX_BYTES.to::<u64>() {
             return value_error("oversized orthotactic artifact");
         }
-        let mut deserializer = serde_json::Deserializer::from_slice(json_text(&content)?);
-        let payload: Result<Payload, _> = de::Deserialize::deserialize(&mut deserializer);
-        let payload = payload.and_then(|payload| deserializer.end().map(|()| payload)).map_err(|error| LoadError::json(&error))?;
-        drop(content);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        if reader.fill_buf().map_err(|error| LoadError::os(&error, path))?.starts_with(b"\xef\xbb\xbf") {
+            reader.consume(3);
+        }
+        let mut deserializer = serde_json::Deserializer::from_reader(&mut reader);
+        let parsed: Result<Payload, _> = de::Deserialize::deserialize(&mut deserializer).and_then(|payload| deserializer.end().map(|()| payload));
+        let payload = match parsed {
+            Ok(payload) => payload,
+            Err(error) => {
+                // On error, validate UTF-8 on the full bytes so malformed encoding still reports UnicodeDecodeError.
+                drop(reader);
+                let raw = read_limited(path, ORTHO_ARTIFACT_MAX_BYTES)?;
+                let _ = json_text(&raw)?;
+                return Err(LoadError::json(&error));
+            }
+        };
+        drop(reader);
         let mut model = Self::from_payload(payload)?;
         if let Some(identifier) = identifier {
             let _ = model.identifier.set(identifier);

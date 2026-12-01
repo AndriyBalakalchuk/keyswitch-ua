@@ -246,50 +246,112 @@ fn main() {
     let root = PathBuf::from(option(&arguments, "--root").unwrap_or_else(|| fail("--root is required")));
     let released_folder = PathBuf::from(option(&arguments, "--released").unwrap_or_else(|| fail("--released is required")));
     let manifest_path = option(&arguments, "--manifest").map_or_else(|| root.join(".t/field/manifest.json"), PathBuf::from);
-    let replay = option(&arguments, "--replay").map_or_else(
-        || std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("ks-replay"))).unwrap_or_else(|| PathBuf::from("ks-replay")),
-        PathBuf::from,
-    );
+    let explicit_replay = option(&arguments, "--replay").map(PathBuf::from);
     let jobs: usize = option(&arguments, "--jobs").and_then(|text| text.parse().ok()).unwrap_or(4);
     let speller = arguments.iter().any(|argument| argument == "--speller");
     if speller && let Err(error) = ks_replay::harness::spellers_ready(&ks_hunspell::hunspell_speller(ks_config::history::data_dir())) {
         fail(format!("--speller: {error}"));
     }
-    let speller = speller.then_some("--speller");
     let text = std::fs::read_to_string(&manifest_path).unwrap_or_else(|_| fail(format!("no field manifest at {}: the batteries are not on this machine", manifest_path.display())));
     let manifest: Value = serde_json::from_str(&text).unwrap_or_else(|_| fail("the manifest is no JSON"));
-    let batteries: Vec<(String, PathBuf)> = manifest["batteries"].as_object().map_or_else(Vec::new, |table| {
+    let mut batteries: Vec<(String, PathBuf)> = manifest["batteries"].as_object().map_or_else(Vec::new, |table| {
         table.iter().map(|(name, path)| (name.clone(), root.join(path.as_str().unwrap_or_default()))).collect()
     });
     if batteries.is_empty() {
         fail("the field manifest names no battery");
     }
-    let scratch = std::env::temp_dir().join(format!("field-gate-{}", std::process::id()));
-    private_folder(&scratch).unwrap_or_else(|_| fail("no scratch folder"));
-    let (next, failures) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
-    std::thread::scope(|scope| {
-        for _ in 0..jobs.max(1) {
-            scope.spawn(|| {
-                while let Some((name, battery)) = batteries.get(next.fetch_add(1, Ordering::SeqCst)) {
-                    let status = Command::new(&replay).arg(battery).arg(scratch.join(format!("{name}.json"))).args(speller).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-                    if !status.is_ok_and(|status| status.success()) {
-                        failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(name.clone());
+    // Replay largest batteries first so workers finish together without a long single-thread tail.
+    batteries.sort_by(|a, b| {
+        let size = |path: &Path| std::fs::metadata(path).map_or(0, |meta| meta.len());
+        size(&b.1).cmp(&size(&a.1)).then_with(|| a.0.cmp(&b.0))
+    });
+    let mut released = BTreeMap::new();
+    let mut candidate = BTreeMap::new();
+    if let Some(replay) = explicit_replay {
+        let speller_arg = speller.then_some("--speller");
+        let scratch = std::env::temp_dir().join(format!("field-gate-{}", std::process::id()));
+        private_folder(&scratch).unwrap_or_else(|_| fail("no scratch folder"));
+        let (next, failures) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+        std::thread::scope(|scope| {
+            for _ in 0..jobs.max(1) {
+                scope.spawn(|| {
+                    while let Some((name, battery)) = batteries.get(next.fetch_add(1, Ordering::SeqCst)) {
+                        let status = Command::new(&replay).arg(battery).arg(scratch.join(format!("{name}.json"))).args(speller_arg).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                        if !status.is_ok_and(|status| status.success()) {
+                            failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(name.clone());
+                        }
                     }
+                });
+            }
+        });
+        let failed = failures.into_inner().unwrap_or_default();
+        if !failed.is_empty() {
+            let _ = std::fs::remove_dir_all(&scratch);
+            fail(format!("the replay of batteries {failed:?} failed"));
+        }
+        for (name, _) in &batteries {
+            released.insert(name.clone(), read_rows(&released_folder.join(format!("{name}.json"))));
+            candidate.insert(name.clone(), read_rows(&scratch.join(format!("{name}.json"))));
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+    } else {
+        // Load every model once and replay all batteries in-process across worker threads sharing the same weights.
+        let shared = if speller {
+            ks_replay::harness::Bundle::with_speller(None, &ks_hunspell::hunspell_speller(ks_config::history::data_dir()))
+                .unwrap_or_else(|error| fail(format!("--speller: {error}")))
+        } else {
+            ks_replay::harness::Bundle::load(None)
+        };
+        let next = AtomicUsize::new(0);
+        let results: Mutex<BTreeMap<String, Rows>> = Mutex::new(BTreeMap::new());
+        let released_map: Mutex<BTreeMap<String, Rows>> = Mutex::new(BTreeMap::new());
+        std::thread::scope(|scope| {
+            // Read released reports concurrently while workers start replaying.
+            let released_ref = &released_map;
+            let batteries_ref = &batteries;
+            let released_dir = &released_folder;
+            scope.spawn(move || {
+                for (name, _) in batteries_ref {
+                    let rows = read_rows(&released_dir.join(format!("{name}.json")));
+                    released_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.clone(), rows);
                 }
             });
-        }
-    });
-    let failed = failures.into_inner().unwrap_or_default();
-    if !failed.is_empty() {
-        let _ = std::fs::remove_dir_all(&scratch);
-        fail(format!("the replay of batteries {failed:?} failed"));
+            let worker_count = jobs.max(1).min(batteries.len());
+            for _ in 0..worker_count {
+                let mut worker = shared.fork();
+                let next_ref = &next;
+                let results_ref = &results;
+                scope.spawn(move || {
+                    while let Some((name, battery)) = batteries_ref.get(next_ref.fetch_add(1, Ordering::SeqCst)) {
+                        let report = ks_replay::runner::replay_with_bundle(&mut worker, battery, None);
+                        let mut rows = Rows::new();
+                        for entry in report.rows {
+                            let row = Row {
+                                stream: entry.stream,
+                                index: entry.index,
+                                time: entry.time,
+                                typed: entry.typed,
+                                other: entry.other,
+                                intended: entry.intended,
+                                shown: entry.shown,
+                                owner_labelled: entry.owner_labelled,
+                                version: entry.version,
+                                waits: entry.waits,
+                            };
+                            if rows.insert((row.stream, row.index), row).is_some() {
+                                fail(format!("{name}.json holds one word twice"));
+                            }
+                        }
+                        results_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.clone(), rows);
+                    }
+                    worker.clean();
+                });
+            }
+        });
+        shared.clean();
+        released = released_map.into_inner().unwrap_or_default();
+        candidate = results.into_inner().unwrap_or_default();
     }
-    let (mut released, mut candidate) = (BTreeMap::new(), BTreeMap::new());
-    for (name, _) in &batteries {
-        released.insert(name.clone(), read_rows(&released_folder.join(format!("{name}.json"))));
-        candidate.insert(name.clone(), read_rows(&scratch.join(format!("{name}.json"))));
-    }
-    let _ = std::fs::remove_dir_all(&scratch);
     let verdicts = read_verdicts(&root.join(manifest["verdicts"].as_str().unwrap_or_default()));
     let result = compare(&released, &candidate, &verdicts);
     if let Some(record) = option(&arguments, "--record") {

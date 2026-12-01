@@ -249,7 +249,7 @@ impl EngineCore {
             field: field.clone(),
         };
         let readers = PrefixReaders { ortho: self.context_policy.ortho.as_deref(), terms: terms.as_deref(), typed_terms: None };
-        let prediction = model.predict_with_readers(&item, [&sides[0], &sides[1]], readers)?;
+        let prediction = model.predict_with_evidence(&item, [&sides[0], &sides[1]], readers, [baseline.source_evidence, baseline.target_evidence])?;
         let action = prediction.action.as_str();
         technical_event!(
             self.shared, "prefix_decision", "action": action, "score": logged(prediction.probability), "threshold": logged(model.threshold_for(baseline.source_group)),

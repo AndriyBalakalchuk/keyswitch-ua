@@ -159,7 +159,7 @@ fn profile(root: &Path, resources: &Resources, spelling: bool) -> Result<Profile
         let onboard = ks_lang::LanguageModel::load(locale, std::iter::empty::<&str>(), &[root.join("model/intent_v1/sources")], ks_lang::LanguageModel::disabled_speller());
         if spelling {
             let stems = dictionary_stems(Path::new(models[group].speller.source()), PREFIX_INDEX_DICTIONARY_MAX_BYTES);
-            indexes.push(PrefixIndex::new(onboard.frequencies.words().iter().chain(stems.iter()), onboard.frequencies.clone()));
+            indexes.push(PrefixIndex::new(onboard.frequencies.words().iter().chain(stems.iter().map(str::to_owned)), onboard.frequencies.clone()));
         } else {
             indexes.push(PrefixIndex::new(onboard.frequencies.words().iter(), onboard.frequencies.clone()));
         }

@@ -18,7 +18,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -224,6 +223,17 @@ pub fn extract_features(
     membership_seed: u64,
     ngram_orders: &[i64],
 ) -> Result<FeatureVector, LoadError> {
+    extract_features_inner(evidence, dimension, hash_seed, membership_seed, ngram_orders, true)
+}
+
+fn extract_features_inner(
+    evidence: &IntentModelInput<'_>,
+    dimension: i64,
+    hash_seed: u64,
+    membership_seed: u64,
+    ngram_orders: &[i64],
+    compute_fingerprints: bool,
+) -> Result<FeatureVector, LoadError> {
     validate_dimension(dimension)?;
     validate_membership_seed(membership_seed, hash_seed)?;
     let orders = validate_orders(ngram_orders)?;
@@ -237,7 +247,7 @@ pub fn extract_features(
         }
         let (bucket, sign) = hashed_feature(name, dimension, hash_seed);
         additions.push((bucket, value * sign.to::<f64>()));
-        if character {
+        if compute_fingerprints && character {
             fingerprints.push(fnv1a64(name, membership_seed));
         }
     };
@@ -275,8 +285,10 @@ pub fn extract_features(
         }
     }
     values.retain(|item| item.1 != 0.0);
-    fingerprints.sort_unstable();
-    fingerprints.dedup();
+    if compute_fingerprints {
+        fingerprints.sort_unstable();
+        fingerprints.dedup();
+    }
     Ok(FeatureVector { values, character_fingerprints: fingerprints })
 }
 
@@ -291,13 +303,13 @@ fn add_character_features(token: &str, group_number: i64, polarity: f64, orders:
         if length < order {
             continue;
         }
-        // Counter(...): first occurrence first.
-        let mut counts: Vec<(&str, u64)> = Vec::new();
-        let mut index: HashMap<&str, usize> = HashMap::new();
+        // Counter(...): first occurrence first. Tokens are bounded to at most 64 chars, so a small flat scan beats a HashMap.
+        let mut counts: Vec<(&str, u64)> = Vec::with_capacity(length + 1 - order);
         for start in 0..=(length - order) {
             let gram = bounded.get(offsets[start]..offsets[start + order]).unwrap_or_default();
-            if let Some(&slot) = index.get(gram) { counts[slot].1 += 1 } else {
-                index.insert(gram, counts.len());
+            if let Some(entry) = counts.iter_mut().find(|entry| entry.0 == gram) {
+                entry.1 += 1;
+            } else {
                 counts.push((gram, 1));
             }
         }
@@ -388,8 +400,10 @@ impl SparseWeights {
 /// Immutable KSLM v4 model with direction-calibrated inference.
 pub struct LinearNgramModel {
     pub dimension: i64,
-    /// The manifest as the file holds it: `metadata` is parsed from it on demand.
-    manifest: Vec<u8>,
+    /// The manifest bytes, kept in memory only when loaded without a `source_path`; a file-backed model reads its
+    /// manifest on demand from disk (`metadata`), saving ~0.5 MiB of resident memory.
+    manifest: Option<Vec<u8>>,
+    manifest_length: usize,
     weights: SparseWeights,
     /// The supported fingerprints, sorted.
     fingerprints: Vec<u64>,
@@ -425,8 +439,22 @@ impl LinearNgramModel {
     /// `metadata`: training diagnostics, parsed from the manifest on demand.
     #[must_use]
     pub fn metadata(&self) -> Value {
-        let manifest: Value = serde_json::from_slice(&self.manifest).expect("the manifest was validated");
-        manifest.get("metadata").cloned().unwrap_or_else(|| Value::Object(serde_json::Map::new()))
+        let loaded;
+        let bytes: &[u8] = if let Some(bytes) = &self.manifest {
+            bytes
+        } else {
+            loaded = self.source_path.as_ref().and_then(|path| {
+                use std::io::{Read as _, Seek as _, SeekFrom};
+                let mut file = std::fs::File::open(path).ok()?;
+                file.seek(SeekFrom::Start(HEADER_SIZE.to::<u64>())).ok()?;
+                let mut buf = vec![0_u8; self.manifest_length];
+                file.read_exact(&mut buf).ok()?;
+                Some(buf)
+            }).unwrap_or_default();
+            &loaded
+        };
+        let manifest = serde_json::from_slice::<Value>(bytes).ok();
+        manifest.and_then(|value| value.get("metadata").cloned()).unwrap_or_else(|| Value::Object(serde_json::Map::new()))
     }
 
     /// `weights[bucket]`.
@@ -441,7 +469,8 @@ impl LinearNgramModel {
     }
 
     pub fn predict(&self, evidence: &IntentModelInput<'_>) -> Result<LinearPrediction, LoadError> {
-        let features = extract_features(evidence, self.dimension, self.fnv_seed, self.membership_seed, &self.ngram_orders)?;
+        let has_fingerprints = !self.fingerprints.is_empty();
+        let features = extract_features_inner(evidence, self.dimension, self.fnv_seed, self.membership_seed, &self.ngram_orders, has_fingerprints)?;
         let mut logit = self.bias;
         for &(bucket, value) in &features.values {
             logit += f64::from(self.weight(bucket.to::<usize>())) * self.weight_scale * value;
@@ -453,9 +482,11 @@ impl LinearNgramModel {
         let trigger = evidence.trigger.index();
         let threshold_logit = self.threshold_logits[trigger][direction.index()];
         let threshold = self.thresholds[trigger][direction.index()];
-        let coverage = {
+        let coverage = if has_fingerprints {
             let supported = features.character_fingerprints.iter().filter(|&&fingerprint| self.is_supported(fingerprint)).count();
             share_of(supported, features.character_fingerprints.len())
+        } else {
+            0.0
         };
         Ok(LinearPrediction { logit, probability, threshold, coverage, should_switch: calibrated >= threshold_logit, model_version: self.model_version.clone() })
     }
@@ -636,7 +667,7 @@ fn decode_container(data: Vec<u8>, source_path: Option<PathBuf>) -> Result<Linea
     }
     let fingerprints: Vec<u64> = (0..fingerprint_count).map(entry).collect();
     let weights = SparseWeights::new(payload, dimension);
-    let manifest = manifest_bytes.to_vec();
+    let manifest = source_path.is_none().then(|| manifest_bytes.to_vec());
 
     let checksum = sha256_hex(&data);
     let mut thresholds = [[0.0; 2]; 6];
@@ -648,6 +679,7 @@ fn decode_container(data: Vec<u8>, source_path: Option<PathBuf>) -> Result<Linea
     Ok(LinearNgramModel {
         dimension: dimension.to::<i64>(),
         manifest,
+        manifest_length,
         weights,
         fingerprints,
         weight_scale,
@@ -827,15 +859,17 @@ impl<'de> DeserializeSeed<'de> for MetadataSeed<'_> {
     type Value = bool;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
-        let walker = MetadataWalker { error: self.error, field: "manifest.metadata".to_string(), depth: 0 };
+        let mut field = String::from("manifest.metadata");
+        let walker = MetadataWalker { error: self.error, field: &mut field, depth: 0 };
         deserializer.deserialize_any(walker)
     }
 }
 
-/// `_validated_json_value`, as a visitor: the value is the answer to "is it an object".
+/// `_validated_json_value`, as a visitor: the value is the answer to "is it an object". Reuses one `field` buffer
+/// across the whole metadata tree instead of allocating a path string per nested value.
 struct MetadataWalker<'a> {
     error: &'a RefCell<Option<LoadError>>,
-    field: String,
+    field: &'a mut String,
     depth: usize,
 }
 
@@ -892,8 +926,10 @@ impl<'de> Visitor<'de> for MetadataWalker<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<bool, A::Error> {
         if self.enter() {
-            let field = format!("{}[]", self.field);
-            while access.next_element_seed(MetadataItem { error: self.error, field: &field, depth: self.depth + 1 })?.is_some() {}
+            let saved = self.field.len();
+            self.field.push_str("[]");
+            while access.next_element_seed(MetadataItem { error: self.error, field: self.field, depth: self.depth + 1 })?.is_some() {}
+            self.field.truncate(saved);
         } else {
             while access.next_element::<IgnoredAny>()?.is_some() {}
         }
@@ -902,10 +938,13 @@ impl<'de> Visitor<'de> for MetadataWalker<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<bool, A::Error> {
         let walk = self.enter();
-        while let Some(key) = access.next_key::<String>()? {
+        while let Some(key) = access.next_key::<std::borrow::Cow<'de, str>>()? {
             if walk {
-                let field = format!("{}.{key}", self.field);
-                access.next_value_seed(MetadataItem { error: self.error, field: &field, depth: self.depth + 1 })?;
+                let saved = self.field.len();
+                self.field.push('.');
+                self.field.push_str(&key);
+                access.next_value_seed(MetadataItem { error: self.error, field: self.field, depth: self.depth + 1 })?;
+                self.field.truncate(saved);
             } else {
                 access.next_value::<IgnoredAny>()?;
             }
@@ -916,7 +955,7 @@ impl<'de> Visitor<'de> for MetadataWalker<'_> {
 
 struct MetadataItem<'a> {
     error: &'a RefCell<Option<LoadError>>,
-    field: &'a str,
+    field: &'a mut String,
     depth: usize,
 }
 
@@ -924,7 +963,7 @@ impl<'de> DeserializeSeed<'de> for MetadataItem<'_> {
     type Value = bool;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
-        deserializer.deserialize_any(MetadataWalker { error: self.error, field: self.field.to_string(), depth: self.depth })
+        deserializer.deserialize_any(MetadataWalker { error: self.error, field: self.field, depth: self.depth })
     }
 }
 
@@ -1229,7 +1268,8 @@ mod tests {
         let seventeen: String = (0..17).map(|index| format!("\"{index:02}\":1")).collect::<Vec<_>>().join(",");
         assert_eq!(read_manifest(format!("{{{seventeen}}}").as_bytes()).err().unwrap().message, "KSLM manifest fields do not match schema");
         let error = RefCell::new(Some(LoadError::value("first")));
-        let walker = MetadataWalker { error: &error, field: "f".to_owned(), depth: 99 };
+        let mut field = "f".to_owned();
+        let walker = MetadataWalker { error: &error, field: &mut field, depth: 99 };
         assert!(!Visitor::visit_f64::<serde_json::Error>(walker, f64::INFINITY).unwrap());
         assert_eq!(error.borrow().as_ref().unwrap().message, "first");
     }
@@ -1302,7 +1342,8 @@ mod tests {
         assert!(read_manifest(b"[1]").is_err());
         assert!(read_manifest(b"\xff").is_err());
         let error = RefCell::new(None);
-        let walker = MetadataWalker { error: &error, field: "f".to_owned(), depth: 0 };
+        let mut field = "f".to_owned();
+        let walker = MetadataWalker { error: &error, field: &mut field, depth: 0 };
         assert!(!Visitor::visit_f64::<serde_json::Error>(walker, f64::INFINITY).unwrap());
         assert!(error.borrow().is_some());
         assert!(validated_json_value(&serde_json::json!(1), "f", INTENT_METADATA_MAX_DEPTH + 1).is_err());

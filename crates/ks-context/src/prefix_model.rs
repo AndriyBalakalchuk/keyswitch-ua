@@ -13,7 +13,7 @@ use crate::constants::{
 use crate::context_model::{first_greatest, softmax, ContextAction, ContextPrediction, ACTIONS};
 use crate::flat_table::{Artifact, WeightSpec, WeightTable, ACTION_COUNT};
 use crate::input_context::FieldContext;
-use ks_lang::early_switch::PrefixIndex;
+use ks_lang::early_switch::{PrefixEvidence, PrefixIndex};
 use ks_lang::{LanguageModel, LoadError};
 use ks_text::{pystr, ucd};
 use serde_json::Value;
@@ -47,7 +47,13 @@ pub struct PrefixSide<'a> {
 }
 
 /// The features of schema one, frozen. `sides` are the groups 0 and 1.
+#[must_use]
 pub fn features(item: &PrefixInput, sides: [&PrefixSide<'_>; 2]) -> indexmap::IndexMap<String, f64> {
+    features_with_evidence(item, sides, [None, None])
+}
+
+/// Schema one features reusing any [`PrefixEvidence`] already computed by the baseline check (`[source, target]`).
+pub(crate) fn features_with_evidence(item: &PrefixInput, sides: [&PrefixSide<'_>; 2], cached: [Option<PrefixEvidence>; 2]) -> indexmap::IndexMap<String, f64> {
     let original = pystr::casefold(&item.original);
     let alternate = pystr::casefold(&item.alternative);
     let mut result = indexmap::IndexMap::new();
@@ -62,9 +68,9 @@ pub fn features(item: &PrefixInput, sides: [&PrefixSide<'_>; 2]) -> indexmap::In
     put("target:letters".to_string(), flag(pystr::isalpha(&alternate)));
     put("token:capitals".to_string(), flag(pystr::slice(&item.original, Some(1), None).chars().any(ucd::isupper)));
     put("token:digits".to_string(), flag(original.chars().any(ucd::isdigit)));
-    for (name, text, group) in [("source", &original, item.source_group), ("target", &alternate, 1 - item.source_group)] {
+    for (slot, (name, text, group)) in [("source", &original, item.source_group), ("target", &alternate, 1 - item.source_group)].into_iter().enumerate() {
         let side = sides[usize::try_from(group).expect("a layout group is 0 or 1")];
-        let evidence = side.index.completions(text);
+        let evidence = cached[slot].unwrap_or_else(|| side.index.completions(text));
         let score = side.model.score(text);
         put(format!("{name}:empty"), flag(evidence.completions == 0));
         put(format!("{name}:completions"), evidence.completions.to::<f64>().ln_1p() / PREFIX_V1_COMPLETIONS_LOG_DIVISOR.to::<f64>());

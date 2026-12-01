@@ -16,7 +16,11 @@ use crate::tables::{TableBuilder, WordTable};
 
 /// How many leading codes of a key at most number its bucket instead of being stored. Declared here and not in
 /// `constants.rs`: that file is pinned by the seals of the intent, boundary and orthotactic models.
-const BUCKET_CODES: usize = 2;
+const BUCKET_CODES: usize = 3;
+/// Maximum `alphabet.len() + 1` whose codes fit in six bits (two codes packed into 12 bits, 1.5 bytes per key).
+const PACKED12_MAX_BASE: usize = 64;
+/// Upper code-point bound handled by the fast stack bitset in `sorted_keys`.
+const PACKED_FAST_BITSET_LIMIT: usize = 0x8000;
 
 #[derive(Clone, Debug)]
 enum GramValues {
@@ -25,11 +29,46 @@ enum GramValues {
     Float(Vec<f64>),
 }
 
+/// Remainder codes of each entry after its leading bucket codes: raw bytes or two 6-bit codes packed into 12 bits.
+#[derive(Clone, Debug)]
+enum KeyStorage {
+    Raw(Vec<u8>),
+    Packed12(Vec<u8>),
+}
+
+impl KeyStorage {
+    fn pack12_get(bytes: &[u8], index: usize) -> u16 {
+        let base = (index / 2) * 3;
+        if index.is_multiple_of(2) {
+            (u16::from(bytes[base]) << 4) | (u16::from(bytes[base + 1]) >> 4)
+        } else {
+            (u16::from(bytes[base + 1] & 0x0F) << 8) | u16::from(bytes[base + 2])
+        }
+    }
+
+    fn code_bytes(&self, index: usize, size: usize, out: &mut [u8; PACKED_GRAM_KEY_BYTES]) -> usize {
+        match self {
+            KeyStorage::Raw(keys) => {
+                out[..size].copy_from_slice(&keys[index * size..(index + 1) * size]);
+                size
+            }
+            KeyStorage::Packed12(bytes) => {
+                let packed = Self::pack12_get(bytes, index);
+                out[0] = (packed >> 6).to::<u8>();
+                out[1] = (packed & 0x3F).to::<u8>();
+                2
+            }
+        }
+    }
+}
+
 /// A read-only table of grams to floats, keyed by the grams' characters packed into integers.
 #[derive(Clone, Debug)]
 pub struct PackedGrams {
     /// Sorted; every character the table holds has a code from 1, its position plus one.
     alphabet: Vec<char>,
+    /// Direct lookup for ASCII characters (`0` if absent, otherwise `code`), avoiding binary search on key-space lookups.
+    ascii: [u8; 128],
     width: usize,
     /// How many leading codes of a key number its bucket.
     lead: usize,
@@ -37,50 +76,87 @@ pub struct PackedGrams {
     /// write in base `alphabet.len() + 1`.
     starts: Vec<u32>,
     /// The codes after the leading ones, `width - lead` of them per entry, in the order of the full keys.
-    keys: Vec<u8>,
+    keys: KeyStorage,
     values: GramValues,
     scale: f64,
 }
 
-/// Sorted full keys of `width` codes split into the buckets of their leading codes and the codes after them. As many
-/// leading codes number the bucket as there are entries for buckets of that size, up to `BUCKET_CODES`.
-fn bucketed(alphabet_len: usize, width: usize, full: &[u8]) -> (usize, Vec<u32>, Vec<u8>) {
-    let count = full.len() / width;
+/// Choose bucket depth and pack sorted full keys directly from the source buffer and winning indices, avoiding an
+/// intermediate sorted-keys allocation.
+fn bucketed(alphabet_len: usize, width: usize, buffer: &[u8], winners: &[u32]) -> (usize, Vec<u32>, KeyStorage) {
+    let count = winners.len();
     let base = alphabet_len + 1;
     let mut lead = 0;
-    while lead < BUCKET_CODES.min(width) && base.pow((lead + 1).to::<u32>()) <= count {
-        lead += 1;
+    while lead < BUCKET_CODES.min(width) {
+        let Some(next_buckets) = base.checked_pow((lead + 1).to::<u32>()) else {
+            break;
+        };
+        let threshold = if lead < 2 { next_buckets } else { next_buckets.saturating_mul(4) };
+        if threshold <= count {
+            lead += 1;
+        } else {
+            break;
+        }
     }
     let buckets = base.pow(lead.to::<u32>());
     let mut starts = vec![0_u32; buckets + 1];
-    let mut keys = Vec::with_capacity(count * (width - lead));
-    for key in full.chunks_exact(width) {
-        let bucket = key[..lead].iter().fold(0, |number, &code| number * base + usize::from(code));
-        starts[bucket + 1] += 1;
-        keys.extend_from_slice(&key[lead..]);
-    }
+    let rest_len = width - lead;
+    let use_pack12 = rest_len == 2 && base <= PACKED12_MAX_BASE;
+    let storage = if use_pack12 {
+        let mut packed = vec![0_u8; (count * 3).div_ceil(2)];
+        for (pos, &index) in winners.iter().enumerate() {
+            let key = &buffer[index.to::<usize>() * width..(index.to::<usize>() + 1) * width];
+            let bucket = key[..lead].iter().fold(0, |number, &code| number * base + usize::from(code));
+            starts[bucket + 1] += 1;
+            let code12 = (u16::from(key[lead]) << 6) | u16::from(key[lead + 1]);
+            let at = (pos / 2) * 3;
+            if pos.is_multiple_of(2) {
+                packed[at] = (code12 >> 4).to::<u8>();
+                packed[at + 1] = ((code12 & 0x0F) << 4).to::<u8>();
+            } else {
+                packed[at + 1] |= (code12 >> 8).to::<u8>();
+                packed[at + 2] = (code12 & 0xFF).to::<u8>();
+            }
+        }
+        KeyStorage::Packed12(packed)
+    } else {
+        let mut keys = Vec::with_capacity(count * rest_len);
+        for &index in winners {
+            let key = &buffer[index.to::<usize>() * width..(index.to::<usize>() + 1) * width];
+            let bucket = key[..lead].iter().fold(0, |number, &code| number * base + usize::from(code));
+            starts[bucket + 1] += 1;
+            keys.extend_from_slice(&key[lead..]);
+        }
+        KeyStorage::Raw(keys)
+    };
     for bucket in 0..buckets {
         starts[bucket + 1] += starts[bucket];
     }
-    (lead, starts, keys)
+    (lead, starts, storage)
 }
 
 /// The sorted keys of a table and, for each, the position of the entry that holds it (the last of equal grams).
 struct SortedKeys {
     alphabet: Vec<char>,
     width: usize,
-    keys: Vec<u8>,
+    buffer: Vec<u8>,
     winners: Vec<u32>,
 }
 
 /// `None` where packing does not fit: too many characters, a zero character, an empty or too long gram.
 fn sorted_keys<'a, I: Iterator<Item = &'a str> + Clone>(names: I, max_width: usize) -> Option<SortedKeys> {
-    let mut seen = vec![0u64; 0x11_0000 / 64];
+    let mut fast = [0u64; PACKED_FAST_BITSET_LIMIT / 64];
+    let mut high: Vec<char> = Vec::new();
     let (mut count, mut width) = (0usize, 0usize);
     for name in names.clone() {
         let mut length = 0;
         for c in name.chars() {
-            seen[c.to::<usize>() / 64] |= 1 << (c.to::<usize>() % 64);
+            let cp = c.to::<usize>();
+            if cp < PACKED_FAST_BITSET_LIMIT {
+                fast[cp / 64] |= 1_u64 << (cp % 64);
+            } else {
+                high.push(c);
+            }
             length += 1;
         }
         if length == 0 || length > max_width {
@@ -89,22 +165,41 @@ fn sorted_keys<'a, I: Iterator<Item = &'a str> + Clone>(names: I, max_width: usi
         width = width.max(length);
         count += 1;
     }
-    let alphabet: Vec<char> = (0..0x11_0000u32).filter(|&cp| seen[cp.to::<usize>() / 64] >> (cp % 64) & 1 == 1).filter_map(char::from_u32).collect();
-    drop(seen);
+    let mut alphabet: Vec<char> = Vec::new();
+    for (word_idx, &bits) in fast.iter().enumerate() {
+        let mut remaining = bits;
+        while remaining != 0 {
+            let bit = remaining.trailing_zeros().to::<usize>();
+            if let Some(c) = char::from_u32((word_idx * 64 + bit).to::<u32>()) {
+                alphabet.push(c);
+            }
+            remaining &= remaining - 1;
+        }
+    }
+    if !high.is_empty() {
+        high.sort_unstable();
+        high.dedup();
+        alphabet.extend(high);
+    }
     if alphabet.len() > PACKED_GRAM_LAST_CODE || alphabet.first() == Some(&'\0') {
         return None;
     }
     let width = width.max(1);
-    // A direct table for the build: a million characters are translated here.
-    let mut codes = vec![0u8; alphabet.last().map_or(0, |&c| c.to::<usize>() + 1)];
+    // A direct table for BMP characters during the build: a million characters are translated here.
+    let max_bmp = alphabet.iter().copied().filter(|&c| c.to::<usize>() < PACKED_FAST_BITSET_LIMIT).map(ks_cast::To::to::<usize>).max().unwrap_or(0);
+    let mut codes = vec![0u8; max_bmp + 1];
     for (index, &c) in alphabet.iter().enumerate() {
-        codes[c.to::<usize>()] = index.to::<u8>() + 1;
+        let cp = c.to::<usize>();
+        if cp < codes.len() {
+            codes[cp] = index.to::<u8>() + 1;
+        }
     }
     let mut buffer = vec![0u8; count * width];
     for (slot, name) in buffer.chunks_exact_mut(width).zip(names) {
         let length = name.chars().count();
         for (byte, c) in slot[width - length..].iter_mut().zip(name.chars()) {
-            *byte = codes[c.to::<usize>()];
+            let cp = c.to::<usize>();
+            *byte = if cp < codes.len() { codes[cp] } else { (alphabet.binary_search(&c).expect("alphabet collected from input") + 1).to::<u8>() };
         }
     }
     drop(codes);
@@ -118,7 +213,6 @@ fn sorted_keys<'a, I: Iterator<Item = &'a str> + Clone>(names: I, max_width: usi
         bytes[PACKED_GRAM_KEY_BYTES - width..].copy_from_slice(key(index));
         u64::from_be_bytes(bytes)
     };
-    let mut keys = Vec::with_capacity(count * width);
     let mut winners = Vec::with_capacity(count);
     let place_bits = u64::BITS - u8::BITS * width.to::<u32>();
     if place_bits > 0 && count.to::<u64>() >> place_bits == 0 {
@@ -127,9 +221,7 @@ fn sorted_keys<'a, I: Iterator<Item = &'a str> + Clone>(names: I, max_width: usi
         order.sort_unstable();
         for (position, &entry) in order.iter().enumerate() {
             if position + 1 == order.len() || order[position + 1] >> place_bits != entry >> place_bits {
-                let index = (entry & place_mask).to::<u32>();
-                keys.extend_from_slice(key(index));
-                winners.push(index);
+                winners.push((entry & place_mask).to::<u32>());
             }
         }
     } else {
@@ -137,14 +229,12 @@ fn sorted_keys<'a, I: Iterator<Item = &'a str> + Clone>(names: I, max_width: usi
         order.sort_unstable();
         for (position, &(number, index)) in order.iter().enumerate() {
             if position + 1 == order.len() || order[position + 1].0 != number {
-                keys.extend_from_slice(key(index));
                 winners.push(index);
             }
         }
     }
-    keys.shrink_to_fit();
     winners.shrink_to_fit();
-    Some(SortedKeys { alphabet, width, keys, winners })
+    Some(SortedKeys { alphabet, width, buffer, winners })
 }
 
 impl PackedGrams {
@@ -162,10 +252,16 @@ impl PackedGrams {
 
     /// The table of sorted keys and the values of their entries, its keys split into buckets.
     fn new(sorted: SortedKeys, values: GramValues) -> PackedGrams {
-        let (lead, starts, mut keys) = bucketed(sorted.alphabet.len(), sorted.width, &sorted.keys);
-        drop(sorted.keys);
-        keys.shrink_to_fit();
-        PackedGrams { alphabet: sorted.alphabet, width: sorted.width, lead, starts, keys, values, scale: 1.0 }
+        let (lead, starts, keys) = bucketed(sorted.alphabet.len(), sorted.width, &sorted.buffer, &sorted.winners);
+        drop(sorted.buffer);
+        drop(sorted.winners);
+        let mut ascii = [0_u8; 128];
+        for (index, &c) in sorted.alphabet.iter().enumerate() {
+            if c.is_ascii() {
+                ascii[c.to::<usize>()] = index.to::<u8>() + 1;
+            }
+        }
+        PackedGrams { alphabet: sorted.alphabet, ascii, width: sorted.width, lead, starts, keys, values, scale: 1.0 }
     }
 
     fn get_index(&self, gram: &[char]) -> Option<usize> {
@@ -174,20 +270,43 @@ impl PackedGrams {
         }
         let mut key = [0u8; PACKED_GRAM_KEY_BYTES];
         let start = self.width - gram.len();
-        for (byte, c) in key[start..self.width].iter_mut().zip(gram) {
-            *byte = (self.alphabet.binary_search(c).ok()?).to::<u8>() + 1;
+        for (byte, &c) in key[start..self.width].iter_mut().zip(gram) {
+            let code = if c.is_ascii() {
+                self.ascii[c.to::<usize>()]
+            } else {
+                (self.alphabet.binary_search(&c).ok()?).to::<u8>() + 1
+            };
+            if code == 0 {
+                return None;
+            }
+            *byte = code;
         }
         let base = self.alphabet.len() + 1;
         let bucket = key[..self.lead].iter().fold(0, |number, &code| number * base + usize::from(code));
-        let rest = &key[self.lead..self.width];
-        let size = self.width - self.lead;
         let (mut low, mut high) = (self.starts[bucket].to::<usize>(), self.starts[bucket + 1].to::<usize>());
-        while low < high {
-            let middle = low + (high - low) / 2;
-            match self.keys[middle * size..(middle + 1) * size].cmp(rest) {
-                std::cmp::Ordering::Less => low = middle + 1,
-                std::cmp::Ordering::Greater => high = middle,
-                std::cmp::Ordering::Equal => return Some(middle),
+        match &self.keys {
+            KeyStorage::Raw(keys) => {
+                let rest = &key[self.lead..self.width];
+                let size = self.width - self.lead;
+                while low < high {
+                    let middle = usize::midpoint(low, high);
+                    match keys[middle * size..(middle + 1) * size].cmp(rest) {
+                        std::cmp::Ordering::Less => low = middle + 1,
+                        std::cmp::Ordering::Greater => high = middle,
+                        std::cmp::Ordering::Equal => return Some(middle),
+                    }
+                }
+            }
+            KeyStorage::Packed12(bytes) => {
+                let target = (u16::from(key[self.lead]) << 6) | u16::from(key[self.lead + 1]);
+                while low < high {
+                    let middle = usize::midpoint(low, high);
+                    match KeyStorage::pack12_get(bytes, middle).cmp(&target) {
+                        std::cmp::Ordering::Less => low = middle + 1,
+                        std::cmp::Ordering::Greater => high = middle,
+                        std::cmp::Ordering::Equal => return Some(middle),
+                    }
+                }
             }
         }
         None
@@ -203,7 +322,16 @@ impl PackedGrams {
 
     #[must_use]
     pub fn get(&self, gram: &str) -> Option<f64> {
-        self.get_chars(&gram.chars().collect::<Vec<char>>())
+        let mut buf = ['\0'; PACKED_GRAM_KEY_BYTES];
+        let mut len = 0;
+        for c in gram.chars() {
+            if len >= self.width {
+                return None;
+            }
+            buf[len] = c;
+            len += 1;
+        }
+        self.get_chars(&buf[..len])
     }
 
     #[must_use]
@@ -233,8 +361,9 @@ impl PackedGrams {
                 number /= base;
             }
             (self.starts[bucket].to::<usize>()..self.starts[bucket + 1].to::<usize>()).map(move |index| {
-                let rest = &self.keys[index * size..(index + 1) * size];
-                let gram = leading.iter().chain(rest).filter(|&&code| code != 0).map(|&code| self.alphabet[code.to::<usize>() - 1]).collect();
+                let mut rest_buf = [0_u8; PACKED_GRAM_KEY_BYTES];
+                let rest_len = self.keys.code_bytes(index, size, &mut rest_buf);
+                let gram = leading.iter().chain(&rest_buf[..rest_len]).filter(|&&code| code != 0).map(|&code| self.alphabet[code.to::<usize>() - 1]).collect();
                 (gram, self.value(index))
             })
         })

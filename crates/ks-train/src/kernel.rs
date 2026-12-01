@@ -122,14 +122,20 @@ impl FeatureMass {
             return Err("feature sample weight must be positive and finite".to_owned());
         }
         for name in features {
-            let previous = self.values.get(name).copied().unwrap_or(0.0);
-            let increment = sample_weight - self.errors.get(name).copied().unwrap_or(0.0);
-            let total = previous + increment;
-            if !total.is_finite() {
-                return Err("feature mass overflow".to_owned());
+            if let Some(previous) = self.values.get_mut(name) {
+                let error = self.errors.get_mut(name).expect("values and errors stay in sync");
+                let increment = sample_weight - *error;
+                let total = *previous + increment;
+                if !total.is_finite() {
+                    return Err("feature mass overflow".to_owned());
+                }
+                *error = (total - *previous) - increment;
+                *previous = total;
+            } else {
+                let key = name.to_owned();
+                self.errors.insert(key.clone(), 0.0);
+                self.values.insert(key, sample_weight);
             }
-            self.errors.insert(name.to_owned(), (total - previous) - increment);
-            self.values.insert(name.to_owned(), total);
         }
         Ok(())
     }

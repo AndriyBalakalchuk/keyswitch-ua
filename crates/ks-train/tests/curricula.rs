@@ -392,7 +392,7 @@ fn each_head_asks_its_question_of_the_frames_it_is_for_and_of_no_others() {
     sets.push(("none".to_owned(), BTreeSet::new()));
     let mut answers: BTreeMap<String, [bool; 2]> = BTreeMap::new();
     // An abbreviation Russian technical text is seen to use: its letters read as letters in the other layout.
-    let abbreviation = TOOLS.tables.term("cyrillic").words().find(|word| word.chars().count() == 3 && word.chars().all(|letter| "йцукенгшщзфывапролдячсмить".contains(letter))).map(ks_text::pystr::upper).expect("an abbreviation");
+    let abbreviation = TOOLS.tables.term("cyrillic").words().find(|word| word.chars().count() == 3 && word.chars().all(|letter| "йцукенгшщзфывапролдячсмить".contains(letter))).as_deref().map(ks_text::pystr::upper).expect("an abbreviation");
     let mut words: Vec<(&str, i64)> = WORDS.to_vec();
     words.push((&abbreviation, 1));
     for (name, set) in &sets {

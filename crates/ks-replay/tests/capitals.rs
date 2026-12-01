@@ -365,7 +365,7 @@ struct Tally {
 fn words_in_capitals() {
     let mut bundle = Bundle::load(None);
     let probe = bundle.session("firefox", 0, Vec::new());
-    let answers = probe.core.context_policy.model.as_ref().is_some_and(|model| model.weights.names().any(|name| name.starts_with(UPPER_FEATURE_PREFIX)));
+    let answers = probe.core.context_policy.model.as_ref().is_some_and(|model| model.weights.has_prefix(UPPER_FEATURE_PREFIX));
     let version = probe.core.context_policy.model.as_ref().map_or_else(String::new, |model| model.version.clone());
     bundle.give_back(probe);
     let mut tallies: BTreeMap<String, Tally> = BTreeMap::new();
