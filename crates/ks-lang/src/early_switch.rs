@@ -498,4 +498,22 @@ mod tests {
         assert_eq!(hunspell_dictionary_path(&format!("x; Hunspell: {}", path.display())), Some(path.clone()));
         std::fs::remove_file(&path).unwrap();
     }
+
+    #[test]
+    fn prefix_index_merges_or_skips_extra_stems_and_respects_limit() {
+        let path = std::env::temp_dir().join(format!("ks-lang-extra-{}.dic", std::process::id()));
+        let source = format!("x; Hunspell: {}", path.display());
+        // All stems already in frequencies -> FrequenciesOnly fast path.
+        std::fs::write(&path, "2\nalpha\nbeta\n").unwrap();
+        let idx = PrefixIndex::from_lexicon(Arc::new(WordTable::from_pairs([("alpha", 10), ("beta", 20)])), &source);
+        assert!(matches!(idx.words, IndexWords::FrequenciesOnly));
+        // Extra stems merged with frequencies and capped by completion limit.
+        std::fs::write(&path, "4\nprea\nprec\npree\npreg\n").unwrap();
+        let idx = PrefixIndex::from_lexicon(Arc::new(WordTable::from_pairs([("preb", 10), ("pred", 20), ("pref", 30)])), &source);
+        assert!(matches!(idx.words, IndexWords::ExtraStems(_)));
+        let ev = idx.completions_limit("pre", 3);
+        assert_eq!(ev.completions, 7);
+        assert_eq!(ev.maximum_frequency, 10);
+        std::fs::remove_file(&path).unwrap();
+    }
 }

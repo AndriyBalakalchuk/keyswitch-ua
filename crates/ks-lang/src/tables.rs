@@ -147,7 +147,7 @@ impl Encoding {
             let mut table = vec![0_u8; max_bmp - min_bmp + 1];
             for (index, &c) in chars.iter().enumerate() {
                 let cp = c.to::<usize>();
-                if cp >= min_bmp && cp <= max_bmp {
+                if cp <= max_bmp {
                     table[cp - min_bmp] = (index + 1).to::<u8>();
                 }
             }
@@ -241,19 +241,14 @@ impl Encoding {
     }
 }
 
-fn compare_encoded(stored: &[u8], query: &EncodedQuery) -> Ordering {
-    let q = query.bytes.as_slice();
-    match query.missing {
-        None => stored.cmp(q),
-        Some((prefix_len, lower_code)) => {
-            let common = stored.len().min(prefix_len);
-            match stored[..common].cmp(&q[..common]) {
-                Ordering::Equal if stored.len() <= prefix_len => Ordering::Less,
-                Ordering::Equal if stored[prefix_len] <= lower_code => Ordering::Less,
-                Ordering::Equal => Ordering::Greater,
-                other @ (Ordering::Less | Ordering::Greater) => other,
-            }
-        }
+fn compare_missing(stored: &[u8], prefix: &[u8], lower_code: u8) -> Ordering {
+    let prefix_len = prefix.len();
+    let common = stored.len().min(prefix_len);
+    match stored[..common].cmp(&prefix[..common]) {
+        Ordering::Equal if stored.len() <= prefix_len => Ordering::Less,
+        Ordering::Equal if stored[prefix_len] <= lower_code => Ordering::Less,
+        Ordering::Equal => Ordering::Greater,
+        other @ (Ordering::Less | Ordering::Greater) => other,
     }
 }
 
@@ -317,9 +312,7 @@ impl CompactWords {
                 while remaining != 0 {
                     let bit = remaining.trailing_zeros().to::<usize>();
                     let cp = (word_idx * 64 + bit).to::<u32>();
-                    if let Some(c) = char::from_u32(cp) {
-                        alphabet.push(c);
-                    }
+                    alphabet.push(char::from_u32(cp).expect("marked from char"));
                     remaining &= remaining - 1;
                 }
             }
@@ -466,13 +459,14 @@ impl CompactWords {
             return (0, false);
         }
         let query = self.encoding.encode_query(word);
-        if query.missing.is_none() {
+        let Some((prefix_len, lower_code)) = query.missing else {
             return self.search_exact_bytes(query.bytes.as_slice());
-        }
+        };
+        let prefix = &query.bytes.as_slice()[..prefix_len];
         let (mut low, mut high) = (0, self.blocks.len());
         while low < high {
             let middle = usize::midpoint(low, high);
-            if compare_encoded(self.block_head(middle).0, &query) == Ordering::Less {
+            if compare_missing(self.block_head(middle).0, prefix, lower_code) == Ordering::Less {
                 low = middle + 1;
             } else {
                 high = middle;
@@ -491,7 +485,7 @@ impl CompactWords {
             buf.truncate(shared);
             buf.extend_from_slice(&self.data[at..at + suffix_len]);
             at += suffix_len;
-            if compare_encoded(buf.as_slice(), &query) != Ordering::Less {
+            if compare_missing(buf.as_slice(), prefix, lower_code) != Ordering::Less {
                 return (block * COMPACT_BLOCK_SIZE + offset, false);
             }
         }
@@ -1232,5 +1226,50 @@ mod tests {
         let table = builder.finish(|a, b| a * 10 + b);
         assert_eq!(table.get("x"), Some(124));
         assert_eq!(table.get("a"), Some(5));
+        assert_eq!((&table).into_iter().collect::<Vec<_>>(), [("a".to_owned(), 5), ("x".to_owned(), 124)]);
+    }
+
+    #[test]
+    fn compact_words_handles_long_entries_wide_alphabets_and_cursor_edges() {
+        // Long words (> 128 bytes) exercise SmallBuf::Heap and multi-byte varints.
+        let long_a = format!("{}{}", "a".repeat(140), "b");
+        let long_b = format!("{}{}", "a".repeat(140), "c");
+        let wide_a = "a\u{2000}x".to_owned();
+        let wide_b = "a\u{1F600}y".to_owned();
+        let mut raw = vec![long_a.clone(), long_b.clone(), wide_a.clone(), wide_b.clone()];
+        raw.sort();
+        let words = CompactWords::from_sorted(raw.iter().map(String::as_str));
+        assert_eq!((&words).into_iter().collect::<Vec<_>>(), raw);
+        assert_eq!(words.find(&long_b), raw.iter().position(|w| w == &long_b));
+        assert_eq!(words.find(&wide_b), raw.iter().position(|w| w == &wide_b));
+        assert_eq!(words.lower_bound("a\u{1F601}"), raw.len());
+        // Advance past the end of a cursor and re-seek across blocks with long words.
+        let mut many: Vec<String> = (0..40).map(|i| format!("{}{:02}", "z".repeat(130), i)).collect();
+        many.sort();
+        let big = CompactWords::from_sorted(many.iter().map(String::as_str));
+        let mut cursor = big.cursor(0, 20);
+        while cursor.peek().is_some() {
+            cursor.advance();
+        }
+        cursor.advance();
+        assert!(cursor.peek().is_none());
+        // Wide alphabet exceeding LUT span, BMP+non-BMP inside LUT span, and non-BMP-only alphabet.
+        let spread = CompactWords::from_sorted(["a", "\u{2000}", "\u{1F600}"]);
+        assert_eq!(spread.find("\u{2000}"), Some(1));
+        assert_eq!(spread.find("\u{1F600}"), Some(2));
+        let bmp_and_high = CompactWords::from_sorted(["a", "\u{1F600}"]);
+        assert_eq!(bmp_and_high.find("\u{1F600}"), Some(1));
+        let high_only = CompactWords::from_sorted(["\u{1F600}", "\u{1F601}"]);
+        assert_eq!(high_only.find("\u{1F601}"), Some(1));
+        // SmallBuf heap clear & len paths (> SMALL_BUF_CAPACITY = 256) and 3-byte varint round-trip.
+        let mut small = SmallBuf::new();
+        small.extend_from_slice(&[b'x'; SMALL_BUF_CAPACITY + 16]);
+        assert_eq!(small.len(), SMALL_BUF_CAPACITY + 16);
+        small.clear();
+        assert_eq!(small.len(), 0);
+        let mut vbuf = Vec::new();
+        write_varint(&mut vbuf, 20_000);
+        let mut at = 0;
+        assert_eq!(read_varint(&vbuf, &mut at), 20_000);
     }
 }

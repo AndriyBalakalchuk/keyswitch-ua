@@ -865,9 +865,6 @@ impl ContextModel {
     /// The answer of the scores; scores that are no numbers are no answer.
     #[must_use]
     pub fn prediction_of(&self, scores: &[f64; ACTION_COUNT], features: &FeatureMap) -> ContextPrediction {
-        if !scores.iter().all(|score| score.is_finite()) {
-            return self.unsupported();
-        }
         self.finish_prediction(scores, self.supports_features(features))
     }
 
@@ -899,5 +896,50 @@ fn integer(value: Option<&Value>) -> Option<i64> {
     match value {
         Some(Value::Number(number)) => number.as_i64(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prediction_of_and_supports_features_cover_all_paths() {
+        let models_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/models");
+        let tables = std::sync::Arc::new(TermTables::load(&models_dir).unwrap());
+        let weights = WeightTable::from_entries([
+            ("pair:a", [1.0, 0.0, 0.0, 0.0]),
+            ("before:word:b", [1.0, 0.0, 0.0, 0.0]),
+            ("after:word:c", [1.0, 0.0, 0.0, 0.0]),
+            ("app:x", [1.0, 0.0, 0.0, 0.0]),
+            ("source:char:0:1:a", [1.0, 0.0, 0.0, 0.0]),
+            ("target:char:1:1:b", [1.0, 0.0, 0.0, 0.0]),
+        ]);
+        // v1 baseline support check.
+        let mut v1 = ContextModel::new(weights.clone(), "context-v1-000000000000", 0.9, tables.clone());
+        v1.feature_version = BASELINE_FEATURE_VERSION;
+        for name in ["pair:a", "before:word:b", "after:word:c", "app:x"] {
+            let mut f1 = FeatureMap::new();
+            f1.insert(name.to_owned(), 1.0);
+            assert!(v1.supports_features(&f1), "{name}");
+        }
+        assert!(!v1.supports_features(&FeatureMap::new()));
+        // v3 regular & digit-dot signs_only support checks + NaN score handling.
+        let v3 = ContextModel::new(weights, "context-v3-000000000000", 0.9, tables);
+        let mut f3 = FeatureMap::new();
+        f3.insert("source:char:0:1:a".to_owned(), 1.0);
+        f3.insert("target:char:1:1:b".to_owned(), 1.0);
+        assert!(v3.supports_features(&f3));
+        assert!(v3.prediction_of(&[1.0, 0.0, 0.0, 0.0], &f3).supported);
+        assert!(!v3.prediction_of(&[f64::NAN, 0.0, 0.0, 0.0], &f3).supported);
+        let mut f_dd = FeatureMap::new();
+        f_dd.insert(format!("{DIGIT_DOT_FEATURE_PREFIX}bias"), 1.0);
+        f_dd.insert("source:char:0:1:a".to_owned(), 1.0);
+        assert!(v3.supports_features(&f_dd));
+        f_dd.insert("target:char:1:1:z".to_owned(), 1.0);
+        assert!(!v3.supports_features(&f_dd));
+        let (missing, _) = ContextModel::try_load(Path::new("/nonexistent-ks-context-models"));
+        assert!(missing.is_none());
     }
 }

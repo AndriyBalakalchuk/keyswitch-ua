@@ -1730,6 +1730,18 @@ fn early_prefix_field_caches_input_buffer_only_until_new_word() {
     assert_eq!(fresh.field_id, "1");
     assert_eq!(fresh.before, "hello ");
 
+    // Case 4: input-buffer snapshot with selection or wrong application is NOT treated as observed-buffer cache hit.
+    core.early_field = None;
+    let mut selected = field("", "");
+    selected.selection = true;
+    *reader.field.lock().expect("not poisoned") = Some(selected);
+    core.strokes = keys("ghbd");
+    assert_eq!(core.early_prefix_field("ghbd", "firefox").1, "context_field_changed");
+    let mut other_app = field("", "");
+    "other".clone_into(&mut other_app.application);
+    *reader.field.lock().expect("not poisoned") = Some(other_app);
+    assert_eq!(core.early_prefix_field("ghbd", "firefox").1, "context_field_changed");
+
     bundle.give_back(session);
     bundle.clean();
 }

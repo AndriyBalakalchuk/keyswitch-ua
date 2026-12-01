@@ -263,5 +263,11 @@ mod tests {
         let plain = shipped.plain_frequencies(&russian);
         assert!(!Arc::ptr_eq(&plain, &russian.frequencies));
         assert_eq!(*plain, LanguageModel::load_tables("ru_RU", std::iter::empty::<&str>(), &shipped.model_roots()).frequencies);
+        // Pre-populating plain_frequencies before engine_language_model hits the already-cached branch.
+        let fresh = Resources::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources"));
+        let standalone = fresh.language_model("en_US", std::iter::empty::<&str>());
+        let cached_plain = fresh.plain_frequencies(&standalone);
+        let eng = fresh.engine_language_model("en_US").unwrap();
+        assert!(Arc::ptr_eq(&cached_plain, &fresh.plain_frequencies(&eng)));
     }
 }

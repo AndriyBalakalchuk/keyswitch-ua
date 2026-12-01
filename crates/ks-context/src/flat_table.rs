@@ -1001,5 +1001,17 @@ mod tests {
         let text = r#"{"a":[1,1,1,1],"b":[0,0.5,1e-05,-2.0]}"#;
         let wanted: String = Sha256::digest(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(digest, wanted);
+        // Escaped feature keys (control char, quote, backslash) + WeightTable::names iterator.
+        for key in ["k\x01", "k\"", "k\\"] {
+            let mut escaped = Names::default();
+            escaped.push(key);
+            let (esc_idx, _) = escaped.index();
+            let esc_digest = checksum(&esc_idx, &[1.0, 0.0, 0.0, 0.0], &[0b1111]);
+            let esc_text = format!("{{{}:[1,0,0,0]}}", ks_text::pyjson::json_string(key, false));
+            let esc_wanted: String = Sha256::digest(esc_text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(esc_digest, esc_wanted);
+        }
+        let table = WeightTable::from_entries([("b", [1.0; 4]), ("a", [2.0; 4])]);
+        assert_eq!(table.names().collect::<Vec<_>>(), ["a", "b"]);
     }
 }

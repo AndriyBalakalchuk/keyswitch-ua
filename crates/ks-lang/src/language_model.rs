@@ -231,9 +231,7 @@ impl GramCounts {
             let mut remaining = bits;
             while remaining != 0 {
                 let bit = remaining.trailing_zeros().to::<usize>();
-                if let Some(c) = char::from_u32((word_idx * 64 + bit).to::<u32>()) {
-                    alphabet.push(c);
-                }
+                alphabet.push(char::from_u32((word_idx * 64 + bit).to::<u32>()).expect("marked from char"));
                 remaining &= remaining - 1;
             }
         }
@@ -871,5 +869,13 @@ mod tests {
         let roots = model_roots_from(Some(if cfg!(windows) { "a;;b" } else { "a::b" }), Path::new("res"));
         assert_eq!(roots[..3], [PathBuf::from("a"), PathBuf::from("b"), Path::new("res").join("models")]);
         assert_eq!(roots.len(), 5);
+    }
+
+    #[test]
+    fn gram_counter_handles_non_bmp_alphabetic_words() {
+        let word = "\u{10428}\u{10429}ab";
+        let freqs = WordTable::from_pairs([(word, 10), ("abcd", 20)]);
+        let model = LanguageModel::new("test", freqs, "test", WordTable::default(), LanguageModel::disabled_speller());
+        assert!(model.score(word).known);
     }
 }

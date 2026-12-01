@@ -996,3 +996,27 @@ pub fn corrected_keys(typed: &[KeyEvent], group: i32, choice: &TypoChoice, templ
     }
     Some(keys)
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_buf_spills_to_heap_cleanly() {
+        let mut buf = CodeBuf::new();
+        for i in 0..=TYPO_STACK_CAP {
+            buf.push((i % 200).to::<u8>());
+        }
+        buf.push(7);
+        assert_eq!(buf.as_slice().len(), TYPO_STACK_CAP + 2);
+        buf.extend_from_slice(&[8, 9]);
+        assert_eq!(buf.as_slice().len(), TYPO_STACK_CAP + 4);
+        buf.truncate(TYPO_STACK_CAP + 1);
+        assert_eq!(buf.as_slice().len(), TYPO_STACK_CAP + 1);
+
+        let mut buf2 = CodeBuf::new();
+        buf2.extend_from_slice(&[1_u8; TYPO_STACK_CAP + 5]);
+        assert_eq!(buf2.as_slice().len(), TYPO_STACK_CAP + 5);
+    }
+}

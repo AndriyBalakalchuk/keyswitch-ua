@@ -88,9 +88,7 @@ fn bucketed(alphabet_len: usize, width: usize, buffer: &[u8], winners: &[u32]) -
     let base = alphabet_len + 1;
     let mut lead = 0;
     while lead < BUCKET_CODES.min(width) {
-        let Some(next_buckets) = base.checked_pow((lead + 1).to::<u32>()) else {
-            break;
-        };
+        let next_buckets = base.pow((lead + 1).to::<u32>());
         let threshold = if lead < 2 { next_buckets } else { next_buckets.saturating_mul(4) };
         if threshold <= count {
             lead += 1;
@@ -170,9 +168,7 @@ fn sorted_keys<'a, I: Iterator<Item = &'a str> + Clone>(names: I, max_width: usi
         let mut remaining = bits;
         while remaining != 0 {
             let bit = remaining.trailing_zeros().to::<usize>();
-            if let Some(c) = char::from_u32((word_idx * 64 + bit).to::<u32>()) {
-                alphabet.push(c);
-            }
+            alphabet.push(char::from_u32((word_idx * 64 + bit).to::<u32>()).expect("marked from char"));
             remaining &= remaining - 1;
         }
     }
@@ -571,5 +567,30 @@ mod tests {
         assert_eq!(plain.get(""), Some(1.0));
         assert_eq!(plain.get_chars(&['b']), Some(1.5));
         assert_eq!(GramTable::from_raw(std::iter::empty(), &[]).len(), 0);
+    }
+
+    #[test]
+    fn packed12_iteration_non_bmp_and_long_queries() {
+        // Enough 4-char grams over 3 chars (base=4): lead=2 (4^2=16 <= 27, 4^3*4=256 > 27) -> rest_len=2 -> Packed12.
+        let mut names = Vec::new();
+        for a in ['a', 'b', 'c'] {
+            for b in ['a', 'b', 'c'] {
+                for c in ['a', 'b', 'c'] {
+                    names.push(format!("{a}{b}{c}a"));
+                }
+            }
+        }
+        let values: Vec<i32> = (1..=names.len().to::<i32>()).collect();
+        let table = GramTable::from_raw(names.iter().map(String::as_str), &values);
+        let packed = table.packed().expect("packed");
+        assert!(matches!(packed.keys, KeyStorage::Packed12(_)));
+        let items: Vec<(String, f64)> = packed.iter().collect();
+        assert_eq!(items.len(), names.len());
+        assert_eq!(packed.get_chars(&['a', 'b', 'c', 'a', 'b']), None);
+        // Non-BMP characters go through the `high` alphabet fallback path.
+        let high_names = ["a\u{1F600}", "b\u{1F600}", "a\u{1F600}"];
+        let high = GramTable::from_raw(high_names.iter().copied(), &[1, 2, 3]);
+        assert_eq!(high.get("a\u{1F600}"), Some(3.0));
+        assert_eq!(high.get("b\u{1F600}"), Some(2.0));
     }
 }
