@@ -223,28 +223,24 @@ impl PrefixIndex {
         if normalized.is_empty() {
             return PrefixEvidence { completions: 0, maximum_frequency: 0, known: false };
         }
-        let end_key = format!("{normalized}\u{ffff}");
         match &self.words {
             IndexWords::FrequenciesOnly => {
                 let words = self.frequencies.words();
-                let start = words.lower_bound(&normalized);
-                let stop = words.lower_bound(&end_key);
+                let (start, stop, known) = words.prefix_range_and_exact(&normalized);
                 let last = stop.min(start.saturating_add(limit));
                 let maximum = (start..last).map(|index| self.frequencies.value_at(index)).max();
                 PrefixEvidence {
                     completions: (stop - start).to::<i64>(),
                     maximum_frequency: maximum.unwrap_or(0),
-                    known: self.frequencies.contains(&normalized),
+                    known,
                 }
             }
             IndexWords::ExtraStems(extra) => {
                 let f_words = self.frequencies.words();
-                let f_start = f_words.lower_bound(&normalized);
-                let f_stop = f_words.lower_bound(&end_key);
-                let s_start = extra.lower_bound(&normalized);
-                let s_stop = extra.lower_bound(&end_key);
+                let (f_start, f_stop, f_known) = f_words.prefix_range_and_exact(&normalized);
+                let (s_start, s_stop, s_known) = extra.prefix_range_and_exact(&normalized);
                 let completions = (f_stop - f_start) + (s_stop - s_start);
-                let known = self.frequencies.contains(&normalized) || extra.contains(&normalized);
+                let known = f_known || s_known;
                 let maximum = if s_start == s_stop {
                     (f_start..f_stop.min(f_start.saturating_add(limit))).map(|index| self.frequencies.value_at(index)).max()
                 } else {
@@ -277,8 +273,7 @@ impl PrefixIndex {
                 PrefixEvidence { completions: completions.to::<i64>(), maximum_frequency: maximum.unwrap_or(0), known }
             }
             IndexWords::Explicit(words) => {
-                let start = words.lower_bound(&normalized);
-                let stop = words.lower_bound(&end_key);
+                let (start, stop, in_words) = words.prefix_range_and_exact(&normalized);
                 let last = stop.min(start.saturating_add(limit));
                 let mut maximum: Option<i64> = None;
                 words.for_each_range(start, last, |_, word| {
@@ -288,7 +283,7 @@ impl PrefixIndex {
                 PrefixEvidence {
                     completions: (stop - start).to::<i64>(),
                     maximum_frequency: maximum.unwrap_or(0),
-                    known: self.frequencies.contains(&normalized) || words.contains(&normalized),
+                    known: in_words || self.frequencies.contains(&normalized),
                 }
             }
         }
@@ -312,20 +307,42 @@ pub fn hunspell_dictionary_path(source: &str) -> Option<PathBuf> {
 /// Read the alphabetic stems of a Hunspell `.dic` file (bounded), sorted.
 #[must_use]
 pub fn dictionary_stems(path: &Path, limit: usize) -> WordList {
-    let Ok(payload) = crate::load_error::read_limited(path, limit) else {
+    use std::io::BufRead as _;
+    let Ok(file) = std::fs::File::open(path) else {
         return WordList::new();
     };
-    if payload.len() > limit {
+    if file.metadata().is_ok_and(|meta| meta.len() > limit.to::<u64>()) {
         return WordList::new();
     }
-    let text = String::from_utf8_lossy(&payload);
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut raw_line = Vec::new();
     let mut stems = WordList::new();
-    for line in pystr::splitlines(&text, false).into_iter().skip(1) {
-        let head = line.split('/').next().unwrap_or("");
-        let head = head.split('\t').next().unwrap_or("");
-        let stem = pystr::casefold(pystr::strip(head));
-        if pystr::isalpha(&stem) {
-            stems.push(&stem);
+    let mut first_line = true;
+    loop {
+        raw_line.clear();
+        let Ok(bytes) = reader.read_until(b'\n', &mut raw_line) else {
+            return WordList::new();
+        };
+        if bytes == 0 {
+            break;
+        }
+        if first_line {
+            first_line = false;
+            continue;
+        }
+        let text = String::from_utf8_lossy(&raw_line);
+        for line in pystr::splitlines(&text, false) {
+            let head = line.split('/').next().unwrap_or("");
+            let head = head.split('\t').next().unwrap_or("");
+            let trimmed = pystr::strip(head);
+            let stem = if trimmed.chars().all(|c| c.is_ascii_lowercase() || ('а'..='я').contains(&c) || c == 'ё') {
+                std::borrow::Cow::Borrowed(trimmed)
+            } else {
+                std::borrow::Cow::Owned(pystr::casefold(trimmed))
+            };
+            if pystr::isalpha(&stem) {
+                stems.push(&stem);
+            }
         }
     }
     stems.sorted_unique()
@@ -495,6 +512,7 @@ mod tests {
         let stems = dictionary_stems(&path, 1000);
         assert_eq!(stems.iter().collect::<Vec<_>>(), ["abc", "слово"]);
         assert!(dictionary_stems(&path, 3).is_empty());
+        assert!(dictionary_stems(&std::env::temp_dir(), 1_000_000).is_empty());
         assert_eq!(hunspell_dictionary_path(&format!("x; Hunspell: {}", path.display())), Some(path.clone()));
         std::fs::remove_file(&path).unwrap();
     }

@@ -539,7 +539,7 @@ impl EngineCore {
         same.then(|| -> KnownWord {
             Arc::new(move |script, word| {
                 let group = ORTHO_LOCALES.iter().position(|(name, _)| *name == script).unwrap_or(0);
-                dictionaries.get().and_then(|models| models.get(group)).is_some_and(|model| model.score(word).known)
+                dictionaries.get().and_then(|models| models.get(group)).is_some_and(|model| model.is_known(word))
             })
         })
     }
@@ -553,7 +553,7 @@ impl EngineCore {
         same.then(|| -> KnownWord {
             Arc::new(move |script, word| {
                 let group = ORTHO_LOCALES.iter().position(|(name, _)| *name == script).unwrap_or(0);
-                dictionaries[group].score(word).known
+                dictionaries[group].is_known(word)
             })
         })
     }

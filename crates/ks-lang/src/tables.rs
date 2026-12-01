@@ -11,6 +11,26 @@ use std::cmp::Ordering;
 
 /// Entries per front-coded block: small enough to scan inside L1 cache, large enough to shrink block offsets 16x.
 const COMPACT_BLOCK_SIZE: usize = 16;
+/// Minimum number of blocks before a 1 KiB first-byte block directory is attached to narrow binary searches.
+const FIRST_BLOCK_DIR_MIN_BLOCKS: usize = 64;
+/// Minimum entries before [`CompactWords::build_block_hints`] constructs an O(1) hash-to-block hint table.
+const BLOCK_HINT_MIN_ENTRIES: usize = 1024;
+/// Number of low bits reserved for the block index inside each `u16` hint slot (top 3 bits carry a hash tag).
+const BLOCK_HINT_BLOCK_BITS: u32 = 13;
+/// Bit mask extracting the 13-bit block index from a `u16` hint slot.
+const BLOCK_HINT_BLOCK_MASK: u16 = 0x1FFF;
+/// Maximum number of blocks addressable inside the 13-bit block field (leaving `0x1FFF` unused so `0xFFFF` is empty).
+const BLOCK_HINT_MAX_BLOCKS: usize = 0x1FFF;
+/// Sentinel `u16` hint slot indicating no key hashes to this slot.
+const BLOCK_HINT_EMPTY: u16 = u16::MAX;
+/// Stack byte buffer width used by `with_encoded_exact` before spilling to a heap `Vec<u8>`.
+const EXACT_STACK_CAPACITY: usize = 64;
+/// Nibble escape sentinel in the one-byte `(shared, suffix_len)` entry header.
+const PAIR_ESCAPE: usize = 15;
+/// First code point covered by the direct Cyrillic lookup table (`U+0400..U+0460`).
+const CYRILLIC_LUT_BASE: usize = 0x0400;
+/// Length of the direct Cyrillic lookup table.
+const CYRILLIC_LUT_LEN: usize = 96;
 /// Stack scratch buffer width for lookups; strings longer than this spill to a `Vec<u8>`.
 const SMALL_BUF_CAPACITY: usize = 256;
 /// Maximum alphabet size for one-byte character coding (`1..=254`, reserving `0` and `255`).
@@ -23,6 +43,8 @@ const VALUE_COMMON_SENTINEL: u16 = u16::MAX - 1;
 const VALUE_APART_SENTINEL: u16 = u16::MAX;
 /// Largest non-negative value stored directly inside a `u16` slot.
 const VALUE_DIRECT_MAX: i64 = 65_533;
+/// Number of `u64` bitmap words per rank checkpoint in [`Values::SparseCommon`].
+const SPARSE_RANK_STRIDE_WORDS: usize = 4;
 
 /// Stack-backed byte buffer for allocation-free lookups on normal words and feature names.
 enum SmallBuf {
@@ -112,17 +134,106 @@ fn read_varint(data: &[u8], at: &mut usize) -> usize {
     }
 }
 
+#[inline]
+fn write_pair(out: &mut Vec<u8>, shared: usize, suffix_len: usize) {
+    let hi = shared.min(PAIR_ESCAPE);
+    let lo = suffix_len.min(PAIR_ESCAPE);
+    out.push(((hi << 4) | lo).to::<u8>());
+    if shared >= PAIR_ESCAPE {
+        write_varint(out, shared - PAIR_ESCAPE);
+    }
+    if suffix_len >= PAIR_ESCAPE {
+        write_varint(out, suffix_len - PAIR_ESCAPE);
+    }
+}
+
+#[inline]
+fn read_pair(data: &[u8], at: &mut usize) -> (usize, usize) {
+    let header = usize::from(data[*at]);
+    *at += 1;
+    let mut shared = header >> 4;
+    let mut suffix_len = header & 0x0F;
+    if shared == PAIR_ESCAPE {
+        shared += read_varint(data, at);
+    }
+    if suffix_len == PAIR_ESCAPE {
+        suffix_len += read_varint(data, at);
+    }
+    (shared, suffix_len)
+}
+
+#[inline]
+fn fxhash64_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0_u64;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+    for &byte in rem {
+        hash = (hash.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+    hash ^ (hash >> 33)
+}
+
+#[inline]
+fn hint_slot_and_tag(hash: u64, cap: usize) -> (usize, u16) {
+    let slot = ((u64::from(hash.low::<u32>()) * cap.to::<u64>()) >> 32).to::<usize>();
+    let tag = (hash >> 61).low::<u16>() << BLOCK_HINT_BLOCK_BITS;
+    (slot, tag)
+}
 fn shared_prefix_len(left: &[u8], right: &[u8]) -> usize {
     left.iter().zip(right).take_while(|(a, b)| a == b).count()
+}
+
+/// Direct lookup tables covering ASCII and Cyrillic without allocating a wide BMP range when a rare symbol (such as
+/// `№`) also occurs in the alphabet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AlphabetLut {
+    ascii: [u8; 128],
+    cyrillic: [u8; CYRILLIC_LUT_LEN],
+    all_in_lut: bool,
+}
+
+impl AlphabetLut {
+    fn from_chars(chars: &[char]) -> Self {
+        let mut ascii = [0_u8; 128];
+        let mut cyrillic = [0_u8; CYRILLIC_LUT_LEN];
+        let mut all_in_lut = true;
+        for (index, &c) in chars.iter().enumerate() {
+            let code = (index + 1).to::<u8>();
+            let cp = c.to::<usize>();
+            if cp < ascii.len() {
+                ascii[cp] = code;
+            } else if (CYRILLIC_LUT_BASE..CYRILLIC_LUT_BASE + CYRILLIC_LUT_LEN).contains(&cp) {
+                cyrillic[cp - CYRILLIC_LUT_BASE] = code;
+            } else {
+                all_in_lut = false;
+            }
+        }
+        AlphabetLut { ascii, cyrillic, all_in_lut }
+    }
+
+    #[inline]
+    fn get(&self, c: char) -> Option<u8> {
+        let cp = c.to::<usize>();
+        if cp < self.ascii.len() {
+            Some(self.ascii[cp])
+        } else if (CYRILLIC_LUT_BASE..CYRILLIC_LUT_BASE + CYRILLIC_LUT_LEN).contains(&cp) {
+            Some(self.cyrillic[cp - CYRILLIC_LUT_BASE])
+        } else {
+            None
+        }
+    }
 }
 
 /// How strings inside a [`CompactWords`] table are encoded as bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Encoding {
     Utf8,
-    /// Sorted distinct characters mapped to `1..=chars.len()`, preserving Unicode code-point order, plus a compact
-    /// direct lookup slice for code points in `lut_base..lut_base + lut.len()` (`0` = absent).
-    Alphabet { chars: Vec<char>, lut_base: usize, lut: Vec<u8> },
+    /// Sorted distinct characters mapped to `1..=chars.len()`, preserving Unicode code-point order, plus direct
+    /// ASCII/Cyrillic lookup tables (`0` = absent).
+    Alphabet { chars: Vec<char>, lut: Box<AlphabetLut> },
 }
 
 /// A query string encoded in a [`CompactWords`]'s byte space. When the query contains a character absent from a
@@ -134,38 +245,16 @@ struct EncodedQuery {
 
 impl Encoding {
     fn from_alphabet(chars: Vec<char>) -> Self {
-        let mut min_bmp = usize::MAX;
-        let mut max_bmp = 0usize;
-        for &c in &chars {
-            let cp = c.to::<usize>();
-            if cp < FAST_BITSET_LIMIT {
-                min_bmp = min_bmp.min(cp);
-                max_bmp = max_bmp.max(cp);
-            }
-        }
-        let (lut_base, lut) = if min_bmp <= max_bmp && max_bmp - min_bmp < 4096 {
-            let mut table = vec![0_u8; max_bmp - min_bmp + 1];
-            for (index, &c) in chars.iter().enumerate() {
-                let cp = c.to::<usize>();
-                if cp <= max_bmp {
-                    table[cp - min_bmp] = (index + 1).to::<u8>();
-                }
-            }
-            (min_bmp, table)
-        } else {
-            (0, Vec::new())
-        };
-        Encoding::Alphabet { chars, lut_base, lut }
+        let lut = Box::new(AlphabetLut::from_chars(&chars));
+        Encoding::Alphabet { chars, lut }
     }
 
     #[inline]
-    fn alphabet_code(chars: &[char], lut_base: usize, lut: &[u8], c: char) -> Result<u8, u8> {
-        let cp = c.to::<usize>();
-        if !lut.is_empty() && cp >= lut_base && cp - lut_base < lut.len() {
-            let code = lut[cp - lut_base];
-            if code != 0 {
-                return Ok(code);
-            }
+    fn alphabet_code(chars: &[char], lut: &AlphabetLut, c: char) -> Result<u8, u8> {
+        if let Some(code) = lut.get(c)
+            && code != 0
+        {
+            return Ok(code);
         }
         match chars.binary_search(&c) {
             Ok(index) => Ok((index + 1).to::<u8>()),
@@ -173,35 +262,55 @@ impl Encoding {
         }
     }
 
-    /// Encode `word` for exact lookup (`find`/`contains`): returns `None` immediately if any character is absent.
+    /// Encode `word` for exact lookup (`find`/`contains`) without zero-initializing or copying a large stack buffer,
+    /// returning `None` immediately if any character is absent from the alphabet.
     #[inline]
-    fn encode_exact(&self, word: &str) -> Option<SmallBuf> {
-        let mut bytes = SmallBuf::new();
+    fn with_encoded_exact<R>(&self, word: &str, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         match self {
-            Encoding::Utf8 => {
-                bytes.extend_from_slice(word.as_bytes());
-                Some(bytes)
-            }
-            Encoding::Alphabet { chars, lut_base, lut } => {
-                for c in word.chars() {
-                    let cp = c.to::<usize>();
-                    let code = if !lut.is_empty() && cp >= *lut_base && cp - *lut_base < lut.len() {
-                        let found = lut[cp - *lut_base];
-                        if found == 0 {
-                            return None;
+            Encoding::Utf8 => Some(f(word.as_bytes())),
+            Encoding::Alphabet { chars, lut } => {
+                if word.len() <= EXACT_STACK_CAPACITY {
+                    let mut stack = [0_u8; EXACT_STACK_CAPACITY];
+                    if word.is_ascii() {
+                        for (slot, &byte) in stack.iter_mut().zip(word.as_bytes()) {
+                            let code = lut.ascii[usize::from(byte)];
+                            if code == 0 {
+                                return None;
+                            }
+                            *slot = code;
                         }
-                        found
-                    } else if !lut.is_empty() && chars.last().is_some_and(|&last| last.to::<usize>() < *lut_base + lut.len()) {
-                        return None;
-                    } else {
-                        match chars.binary_search(&c) {
+                        return Some(f(&stack[..word.len()]));
+                    }
+                    let mut len = 0usize;
+                    for c in word.chars() {
+                        let code = match lut.get(c) {
+                            Some(0) => return None,
+                            Some(code) => code,
+                            None if lut.all_in_lut => return None,
+                            None => match chars.binary_search(&c) {
+                                Ok(index) => (index + 1).to::<u8>(),
+                                Err(_) => return None,
+                            },
+                        };
+                        stack[len] = code;
+                        len += 1;
+                    }
+                    return Some(f(&stack[..len]));
+                }
+                let mut vec = Vec::with_capacity(word.len());
+                for c in word.chars() {
+                    let code = match lut.get(c) {
+                        Some(0) => return None,
+                        Some(code) => code,
+                        None if lut.all_in_lut => return None,
+                        None => match chars.binary_search(&c) {
                             Ok(index) => (index + 1).to::<u8>(),
                             Err(_) => return None,
-                        }
+                        },
                     };
-                    bytes.push(code);
+                    vec.push(code);
                 }
-                Some(bytes)
+                Some(f(&vec))
             }
         }
     }
@@ -213,9 +322,9 @@ impl Encoding {
                 bytes.extend_from_slice(word.as_bytes());
                 EncodedQuery { bytes, missing: None }
             }
-            Encoding::Alphabet { chars, lut_base, lut } => {
+            Encoding::Alphabet { chars, lut } => {
                 for c in word.chars() {
-                    match Self::alphabet_code(chars, *lut_base, lut, c) {
+                    match Self::alphabet_code(chars, lut, c) {
                         Ok(code) => bytes.push(code),
                         Err(pos) => {
                             let prefix_len = bytes.len();
@@ -252,12 +361,15 @@ fn compare_missing(stored: &[u8], prefix: &[u8], lower_code: u8) -> Ordering {
     }
 }
 
-/// A read-only sorted set of unique strings stored in front-coded blocks of 32.
+/// A read-only sorted set of unique strings stored in front-coded blocks of 16.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompactWords {
     encoding: Encoding,
     data: Vec<u8>,
     blocks: Vec<u32>,
+    /// Optional 257-entry first-byte block directory (`first_block[b]..first_block[b + 1]` holds every block whose head
+    /// starts with byte `b`), narrowing binary searches on large tables.
+    first_block: Option<Box<[u32; 257]>>,
     len: usize,
 }
 
@@ -270,7 +382,7 @@ impl Default for CompactWords {
 impl CompactWords {
     #[must_use]
     pub fn empty() -> Self {
-        CompactWords { encoding: Encoding::Utf8, data: Vec::new(), blocks: Vec::new(), len: 0 }
+        CompactWords { encoding: Encoding::Utf8, data: Vec::new(), blocks: Vec::new(), first_block: None, len: 0 }
     }
 
     /// Build from a strictly ascending sequence of strings (`a < b`).
@@ -280,32 +392,40 @@ impl CompactWords {
         I::IntoIter: Clone,
     {
         let iter = words.into_iter();
+        Self::from_sorted_passes(|visit| {
+            for word in iter.clone() {
+                visit(word);
+            }
+        })
+    }
+
+    /// Build from a strictly ascending sequence visited twice via a callback, avoiding an intermediate arena when
+    /// merging two existing tables (such as [`WordTable::with_floor`]).
+    fn from_sorted_passes(for_each_word: impl Fn(&mut dyn FnMut(&str))) -> Self {
         let mut count = 0usize;
         let mut has_non_ascii = false;
         let mut total_bytes = 0usize;
-        for word in iter.clone() {
+        let mut fast = [0_u64; FAST_BITSET_LIMIT / 64];
+        let mut high: Vec<char> = Vec::new();
+        for_each_word(&mut |word| {
             count += 1;
             total_bytes += word.len();
             if !word.is_ascii() {
                 has_non_ascii = true;
             }
-        }
+            for c in word.chars() {
+                let cp = c.to::<usize>();
+                if cp < FAST_BITSET_LIMIT {
+                    fast[cp / 64] |= 1_u64 << (cp % 64);
+                } else {
+                    high.push(c);
+                }
+            }
+        });
         if count == 0 {
             return CompactWords::empty();
         }
         let encoding = if has_non_ascii {
-            let mut fast = [0_u64; FAST_BITSET_LIMIT / 64];
-            let mut high: Vec<char> = Vec::new();
-            for word in iter.clone() {
-                for c in word.chars() {
-                    let cp = c.to::<usize>();
-                    if cp < FAST_BITSET_LIMIT {
-                        fast[cp / 64] |= 1_u64 << (cp % 64);
-                    } else {
-                        high.push(c);
-                    }
-                }
-            }
             let mut alphabet: Vec<char> = Vec::new();
             for (word_idx, &bits) in fast.iter().enumerate() {
                 let mut remaining = bits;
@@ -350,7 +470,8 @@ impl CompactWords {
         let mut blocks = Vec::with_capacity(count.div_ceil(COMPACT_BLOCK_SIZE));
         let mut prev = Vec::<u8>::new();
         let mut current = Vec::<u8>::new();
-        for (index, word) in iter.enumerate() {
+        let mut index = 0usize;
+        for_each_word(&mut |word| {
             current.clear();
             match &encoding {
                 Encoding::Utf8 => current.extend_from_slice(word.as_bytes()),
@@ -366,22 +487,40 @@ impl CompactWords {
                     }
                 }
             }
-            if index % COMPACT_BLOCK_SIZE == 0 {
+            if index.is_multiple_of(COMPACT_BLOCK_SIZE) {
                 blocks.push(u32::try_from(data.len()).expect("compact word table stays under 4 GiB"));
                 write_varint(&mut data, current.len());
                 data.extend_from_slice(&current);
             } else {
                 let shared = shared_prefix_len(&prev, &current);
                 let suffix = &current[shared..];
-                write_varint(&mut data, shared);
-                write_varint(&mut data, suffix.len());
+                write_pair(&mut data, shared, suffix.len());
                 data.extend_from_slice(suffix);
             }
             std::mem::swap(&mut prev, &mut current);
-        }
+            index += 1;
+        });
         data.shrink_to_fit();
         blocks.shrink_to_fit();
-        CompactWords { encoding, data, blocks, len: count }
+        let first_block = if blocks.len() >= FIRST_BLOCK_DIR_MIN_BLOCKS {
+            let mut dir = Box::new([0_u32; 257]);
+            for &offset in &blocks {
+                let mut at = offset.to::<usize>();
+                let length = read_varint(&data, &mut at);
+                if length == 0 {
+                    dir[0] += 1;
+                } else {
+                    dir[usize::from(data[at]) + 1] += 1;
+                }
+            }
+            for slot in 1..dir.len() {
+                dir[slot] += dir[slot - 1];
+            }
+            Some(dir)
+        } else {
+            None
+        };
+        CompactWords { encoding, data, blocks, first_block, len: count }
     }
 
     #[must_use]
@@ -405,13 +544,24 @@ impl CompactWords {
         COMPACT_BLOCK_SIZE.min(self.len - block * COMPACT_BLOCK_SIZE)
     }
 
+    /// Block range `[low, high)` guaranteed to bracket every block whose head starts with `first`.
+    #[inline]
+    fn block_range_for(&self, q: &[u8]) -> (usize, usize) {
+        if let (Some(dir), Some(&first)) = (&self.first_block, q.first()) {
+            let slot = usize::from(first);
+            (dir[slot].to::<usize>(), dir[slot + 1].to::<usize>())
+        } else {
+            (0, self.blocks.len())
+        }
+    }
+
     /// Fast LCP-tracked search when every character of `q` is encodable (`missing == None`): never copies entries into
     /// a scratch buffer and compares each byte of `q` at most once across the entire block.
     fn search_exact_bytes(&self, q: &[u8]) -> (usize, bool) {
         if self.len == 0 {
             return (0, false);
         }
-        let (mut low, mut high) = (0, self.blocks.len());
+        let (mut low, mut high) = self.block_range_for(q);
         while low < high {
             let middle = usize::midpoint(low, high);
             if self.block_head(middle).0 < q {
@@ -430,8 +580,7 @@ impl CompactWords {
         let count = self.block_len(block);
         let mut lcp = shared_prefix_len(head, q);
         for offset in 1..count {
-            let shared = read_varint(&self.data, &mut at);
-            let suffix_len = read_varint(&self.data, &mut at);
+            let (shared, suffix_len) = read_pair(&self.data, &mut at);
             let suffix = &self.data[at..at + suffix_len];
             at += suffix_len;
             match shared.cmp(&lcp) {
@@ -480,8 +629,7 @@ impl CompactWords {
         let mut buf = SmallBuf::new();
         buf.extend_from_slice(head);
         for offset in 1..count {
-            let shared = read_varint(&self.data, &mut at);
-            let suffix_len = read_varint(&self.data, &mut at);
+            let (shared, suffix_len) = read_pair(&self.data, &mut at);
             buf.truncate(shared);
             buf.extend_from_slice(&self.data[at..at + suffix_len]);
             at += suffix_len;
@@ -492,12 +640,175 @@ impl CompactWords {
         (block * COMPACT_BLOCK_SIZE + count, false)
     }
 
+    /// Scan a single block for exact equality against encoded query `q`.
+    fn find_in_block(&self, block: usize, q: &[u8]) -> Option<usize> {
+        let (head, mut at) = self.block_head(block);
+        let mut lcp = shared_prefix_len(head, q);
+        if lcp == head.len() && lcp == q.len() {
+            return Some(block * COMPACT_BLOCK_SIZE);
+        }
+        if head.get(lcp) > q.get(lcp) {
+            return None;
+        }
+        if block + 1 < self.blocks.len() && q >= self.block_head(block + 1).0 {
+            return None;
+        }
+        let count = self.block_len(block);
+        for offset in 1..count {
+            let (shared, suffix_len) = read_pair(&self.data, &mut at);
+            let suffix = &self.data[at..at + suffix_len];
+            at += suffix_len;
+            match shared.cmp(&lcp) {
+                Ordering::Greater => {}
+                Ordering::Less => return None,
+                Ordering::Equal => {
+                    let more = shared_prefix_len(suffix, &q[lcp..]);
+                    lcp += more;
+                    match (suffix.get(more), q.get(lcp)) {
+                        (None, None) => return Some(block * COMPACT_BLOCK_SIZE + offset),
+                        (None, Some(_)) => {}
+                        (Some(_), None) => return None,
+                        (Some(&a), Some(&b)) if a < b => {}
+                        (Some(_), Some(_)) => return None,
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Build a compact open-addressed `u16` hint table (`3`-bit hash tag + `13`-bit block index, `load <= 2/3`) for
+    /// large read-only tables queried heavily by exact key (such as model weight tables), eliminating binary search
+    /// fallbacks. Returns `None` for small or oversized tables.
+    #[must_use]
+    pub fn build_block_hints(&self) -> Option<Vec<u16>> {
+        if self.len < BLOCK_HINT_MIN_ENTRIES || self.blocks.len() >= BLOCK_HINT_MAX_BLOCKS {
+            return None;
+        }
+        let cap = self.len * 3 / 2;
+        let mut hints = vec![BLOCK_HINT_EMPTY; cap];
+        let mut buf = SmallBuf::new();
+        for block in 0..self.blocks.len() {
+            let block_u16 = block.to::<u16>();
+            let (head, mut at) = self.block_head(block);
+            buf.clear();
+            buf.extend_from_slice(head);
+            let count = self.block_len(block);
+            for offset in 0..count {
+                if offset > 0 {
+                    let (shared, suffix_len) = read_pair(&self.data, &mut at);
+                    buf.truncate(shared);
+                    buf.extend_from_slice(&self.data[at..at + suffix_len]);
+                    at += suffix_len;
+                }
+                let (mut slot, tag) = hint_slot_and_tag(fxhash64_bytes(buf.as_slice()), cap);
+                let packed = tag | block_u16;
+                loop {
+                    let existing = hints[slot];
+                    if existing == BLOCK_HINT_EMPTY {
+                        hints[slot] = packed;
+                        break;
+                    }
+                    if existing == packed {
+                        break;
+                    }
+                    slot += 1;
+                    if slot == cap {
+                        slot = 0;
+                    }
+                }
+            }
+        }
+        Some(hints)
+    }
+
+    /// Exact index of `word` accelerated by a `hints` table returned by [`Self::build_block_hints`].
+    #[must_use]
+    pub fn find_with_hints(&self, word: &str, hints: &[u16]) -> Option<usize> {
+        self.encoding.with_encoded_exact(word, |q| {
+            let cap = hints.len();
+            let (mut slot, wanted_tag) = hint_slot_and_tag(fxhash64_bytes(q), cap);
+            loop {
+                let entry = hints[slot];
+                if entry == BLOCK_HINT_EMPTY {
+                    return None;
+                }
+                if (entry & !BLOCK_HINT_BLOCK_MASK) == wanted_tag {
+                    let block = usize::from(entry & BLOCK_HINT_BLOCK_MASK);
+                    if let Some(found) = self.find_in_block(block, q) {
+                        return Some(found);
+                    }
+                }
+                slot += 1;
+                if slot == cap {
+                    slot = 0;
+                }
+            }
+        })?
+    }
+
+    /// Range `[start, stop)` of all entries starting with `prefix`, plus whether `prefix` itself is present.
+    /// Rejects prefixes containing characters absent from the alphabet immediately without touching blocks.
+    #[must_use]
+    pub fn prefix_range_and_exact(&self, prefix: &str) -> (usize, usize, bool) {
+        if self.len == 0 {
+            return (0, 0, false);
+        }
+        if prefix.is_empty() {
+            return (0, self.len, self.block_head(0).0.is_empty());
+        }
+        let Some(range) = self.encoding.with_encoded_exact(prefix, |q| {
+            let (start, exact) = self.search_exact_bytes(q);
+            if start == self.len {
+                return (start, start, false);
+            }
+            let start_block = start / COMPACT_BLOCK_SIZE;
+            let (_, upper) = self.block_range_for(q);
+            let mut low = start_block + 1;
+            let mut high = upper.max(low);
+            while low < high {
+                let middle = usize::midpoint(low, high);
+                if self.block_head(middle).0.starts_with(q) {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            let end_block = low - 1;
+            let base_index = end_block * COMPACT_BLOCK_SIZE;
+            let (head, mut at) = self.block_head(end_block);
+            let count = self.block_len(end_block);
+            let mut lcp = shared_prefix_len(head, q);
+            if base_index >= start && lcp < q.len() {
+                return (start, base_index, exact);
+            }
+            for offset in 1..count {
+                let (shared, suffix_len) = read_pair(&self.data, &mut at);
+                let suffix = &self.data[at..at + suffix_len];
+                at += suffix_len;
+                match shared.cmp(&lcp) {
+                    Ordering::Less => lcp = shared,
+                    Ordering::Equal => lcp += shared_prefix_len(suffix, &q[lcp..]),
+                    Ordering::Greater => {}
+                }
+                if base_index + offset >= start && lcp < q.len() {
+                    return (start, base_index + offset, exact);
+                }
+            }
+            (start, base_index + count, exact)
+        }) else {
+            return (0, 0, false);
+        };
+        range
+    }
+
     /// Exact index of `word`, if present.
     #[must_use]
     pub fn find(&self, word: &str) -> Option<usize> {
-        let encoded = self.encoding.encode_exact(word)?;
-        let (index, exact) = self.search_exact_bytes(encoded.as_slice());
-        exact.then_some(index)
+        self.encoding.with_encoded_exact(word, |q| {
+            let (index, exact) = self.search_exact_bytes(q);
+            exact.then_some(index)
+        })?
     }
 
     /// `bisect_left`: index of the first entry `>= word`, or `self.len()`.
@@ -515,16 +826,8 @@ impl CompactWords {
     /// Whether any entry starts with `prefix`.
     #[must_use]
     pub fn has_prefix(&self, prefix: &str) -> bool {
-        if prefix.is_empty() {
-            return !self.is_empty();
-        }
-        let index = self.lower_bound(prefix);
-        if index >= self.len {
-            return false;
-        }
-        let mut buf = String::new();
-        self.get_into(index, &mut buf);
-        buf.starts_with(prefix)
+        let (start, stop, _) = self.prefix_range_and_exact(prefix);
+        start < stop
     }
 
     /// Decode the `index`-th string into `out`.
@@ -535,8 +838,7 @@ impl CompactWords {
         let mut buf = SmallBuf::new();
         buf.extend_from_slice(head);
         for _ in 0..offset {
-            let shared = read_varint(&self.data, &mut at);
-            let suffix_len = read_varint(&self.data, &mut at);
+            let (shared, suffix_len) = read_pair(&self.data, &mut at);
             buf.truncate(shared);
             buf.extend_from_slice(&self.data[at..at + suffix_len]);
             at += suffix_len;
@@ -625,8 +927,7 @@ impl CompactCursor<'_> {
         self.raw.clear();
         self.raw.extend_from_slice(head);
         for _ in 0..offset {
-            let shared = read_varint(&self.table.data, &mut at);
-            let suffix_len = read_varint(&self.table.data, &mut at);
+            let (shared, suffix_len) = read_pair(&self.table.data, &mut at);
             self.raw.truncate(shared);
             self.raw.extend_from_slice(&self.table.data[at..at + suffix_len]);
             at += suffix_len;
@@ -659,8 +960,7 @@ impl CompactCursor<'_> {
             self.raw.extend_from_slice(head);
             self.at = at;
         } else {
-            let shared = read_varint(&self.table.data, &mut self.at);
-            let suffix_len = read_varint(&self.table.data, &mut self.at);
+            let (shared, suffix_len) = read_pair(&self.table.data, &mut self.at);
             self.raw.truncate(shared);
             self.raw.extend_from_slice(&self.table.data[self.at..self.at + suffix_len]);
             self.at += suffix_len;
@@ -822,10 +1122,12 @@ impl WordList {
     }
 }
 
-/// The values of a table: most counts fit `0..=65_533` or repeat one dominant value (such as a supplement floor), so
-/// `Compact` keeps two bytes per entry plus a small sorted overflow table; denser tables fall back to `i32` or `i64`.
+/// The values of a table: tables dominated by one repeated value (such as a lexicon supplement's synthetic floor) keep
+/// a bitmap and store only the non-dominant entries (`SparseCommon`); ordinary frequency tables use two bytes per entry
+/// plus a small sorted overflow table (`Compact`); denser tables fall back to `i32` or `i64`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Values {
+    SparseCommon { common: i64, present: Vec<u64>, before: Vec<u32>, slots: Vec<u16>, apart: Vec<(u32, i64)> },
     Compact { slots: Vec<u16>, common: i64, apart: Vec<(u32, i64)> },
     Narrow(Vec<i32>),
     Wide(Vec<i64>),
@@ -833,23 +1135,62 @@ enum Values {
 
 impl Values {
     fn new(values: Vec<i64>) -> Self {
-        // Boyer-Moore majority vote over values outside `0..=VALUE_DIRECT_MAX` finds a repeated synthetic floor in O(n).
-        let (mut common, mut votes) = (0_i64, 0_usize);
+        let len = values.len();
+        // Boyer-Moore majority vote over ALL values: detects when one repeated floor dominates >50% of entries.
+        let (mut majority, mut votes) = (0_i64, 0_usize);
+        for &value in &values {
+            if votes == 0 {
+                majority = value;
+                votes = 1;
+            } else if value == majority {
+                votes += 1;
+            } else {
+                votes -= 1;
+            }
+        }
+        let non_majority = values.iter().filter(|&&value| value != majority).count();
+        let word_bits = u64::BITS.to::<usize>();
+        let bitmap_words = len.div_ceil(word_bits);
+        let sparse_apart = values.iter().filter(|&&value| value != majority && !(0..=VALUE_DIRECT_MAX).contains(&value)).count();
+        let sparse_bytes = bitmap_words * 8 + bitmap_words.div_ceil(SPARSE_RANK_STRIDE_WORDS) * 4 + non_majority * 2 + sparse_apart * 16;
+        if len >= 64 && non_majority * 2 < len && sparse_bytes < len * 2 {
+            let mut present = vec![0_u64; bitmap_words];
+            let mut before = Vec::with_capacity(bitmap_words.div_ceil(SPARSE_RANK_STRIDE_WORDS));
+            let mut slots = Vec::with_capacity(non_majority);
+            let mut apart = Vec::with_capacity(sparse_apart);
+            for (index, &value) in values.iter().enumerate() {
+                if index % (word_bits * SPARSE_RANK_STRIDE_WORDS) == 0 {
+                    before.push(slots.len().to::<u32>());
+                }
+                if value != majority {
+                    present[index / word_bits] |= 1_u64 << (index % word_bits);
+                    if (0..=VALUE_DIRECT_MAX).contains(&value) {
+                        slots.push(value.to::<u16>());
+                    } else {
+                        apart.push((slots.len().to::<u32>(), value));
+                        slots.push(VALUE_APART_SENTINEL);
+                    }
+                }
+            }
+            return Values::SparseCommon { common: majority, present, before, slots, apart };
+        }
+        // Boyer-Moore majority vote over values outside `0..=VALUE_DIRECT_MAX`.
+        let (mut common, mut out_votes) = (0_i64, 0_usize);
         for &value in &values {
             if !(0..=VALUE_DIRECT_MAX).contains(&value) {
-                if votes == 0 {
+                if out_votes == 0 {
                     common = value;
-                    votes = 1;
+                    out_votes = 1;
                 } else if value == common {
-                    votes += 1;
+                    out_votes += 1;
                 } else {
-                    votes -= 1;
+                    out_votes -= 1;
                 }
             }
         }
         let apart_count = values.iter().filter(|&&value| !(0..=VALUE_DIRECT_MAX).contains(&value) && value != common).count();
-        if values.len() * 2 + apart_count * 16 <= values.len() * 4 {
-            let mut slots = Vec::with_capacity(values.len());
+        if len * 2 + apart_count * 16 <= len * 4 {
+            let mut slots = Vec::with_capacity(len);
             let mut apart = Vec::with_capacity(apart_count);
             for (index, &value) in values.iter().enumerate() {
                 if (0..=VALUE_DIRECT_MAX).contains(&value) {
@@ -874,6 +1215,27 @@ impl Values {
 
     fn get(&self, index: usize) -> i64 {
         match self {
+            Values::SparseCommon { common, present, before, slots, apart } => {
+                let word_bits = u64::BITS.to::<usize>();
+                let (word, bit) = (index / word_bits, index % word_bits);
+                let bits = present[word];
+                if (bits >> bit) & 1 == 0 {
+                    return *common;
+                }
+                let base = word & !(SPARSE_RANK_STRIDE_WORDS - 1);
+                let mut rank = before[word / SPARSE_RANK_STRIDE_WORDS].to::<usize>();
+                for &word_bits_val in &present[base..word] {
+                    rank += word_bits_val.count_ones().to::<usize>();
+                }
+                rank += (bits & ((1_u64 << bit) - 1)).count_ones().to::<usize>();
+                match slots[rank] {
+                    VALUE_APART_SENTINEL => {
+                        let at = apart.partition_point(|entry| entry.0.to::<usize>() < rank);
+                        apart[at].1
+                    }
+                    direct => i64::from(direct),
+                }
+            }
             Values::Compact { slots, common, apart } => match slots[index] {
                 VALUE_COMMON_SENTINEL => *common,
                 VALUE_APART_SENTINEL => {
@@ -987,31 +1349,48 @@ impl WordTable {
     /// Every key of `extras` (a sorted set) set to `max(table.get(key, 0), value)`.
     #[must_use]
     pub fn with_floor(&self, extras: &WordList, value: i64) -> WordTable {
-        let mut words = WordList::with_capacity(self.len() + extras.len(), extras.arena_bytes());
-        let mut values = Vec::with_capacity(self.len() + extras.len());
+        let floor = value.max(0);
+        let compact = CompactWords::from_sorted_passes(|visit| {
+            let mut cursor = self.words.cursor(0, self.len());
+            let mut j = 0;
+            while cursor.peek().is_some() || j < extras.len() {
+                match cursor.peek() {
+                    Some((_, left)) if j == extras.len() || left < extras.get(j) => {
+                        visit(left);
+                        cursor.advance();
+                    }
+                    Some((_, left)) if left == extras.get(j) => {
+                        visit(left);
+                        cursor.advance();
+                        j += 1;
+                    }
+                    _ => {
+                        visit(extras.get(j));
+                        j += 1;
+                    }
+                }
+            }
+        });
+        let mut values = Vec::with_capacity(compact.len());
         let mut cursor = self.words.cursor(0, self.len());
         let mut j = 0;
         while cursor.peek().is_some() || j < extras.len() {
             match cursor.peek() {
                 Some((i, left)) if j == extras.len() || left < extras.get(j) => {
-                    words.push(left);
                     values.push(self.values.get(i));
                     cursor.advance();
                 }
                 Some((i, left)) if left == extras.get(j) => {
-                    words.push(left);
                     values.push(self.values.get(i).max(value));
                     cursor.advance();
                     j += 1;
                 }
                 _ => {
-                    words.push(extras.get(j));
-                    values.push(value.max(0));
+                    values.push(floor);
                     j += 1;
                 }
             }
         }
-        let compact = CompactWords::from_sorted(words.iter());
         WordTable { words: compact, values: Values::new(values) }
     }
 }
@@ -1075,7 +1454,10 @@ impl TableBuilder {
                 values.push(value);
             }
         }
+        drop(order);
         let compact = CompactWords::from_sorted(unique_indices.iter().map(|&index| self.words.get(index.to::<usize>())));
+        drop(unique_indices);
+        drop(self);
         WordTable { words: compact, values: Values::new(values) }
     }
 }
@@ -1271,5 +1653,42 @@ mod tests {
         write_varint(&mut vbuf, 20_000);
         let mut at = 0;
         assert_eq!(read_varint(&vbuf, &mut at), 20_000);
+        // Non-LUT BMP char (`№`) in lower_bound + >64-byte heap spill in with_encoded_exact (hit, non-LUT hit, miss,
+        // all_in_lut miss).
+        let long_a = format!("{}№", "а".repeat(34));
+        let long_b = format!("{}№", "б".repeat(34));
+        let non_lut = CompactWords::from_sorted(["а", long_a.as_str(), long_b.as_str(), "№"]);
+        assert_eq!(non_lut.lower_bound("№"), 3);
+        assert_eq!(non_lut.find(&long_a), Some(1));
+        assert_eq!(non_lut.find(&format!("{}★", "а".repeat(34))), None);
+        let all_lut = CompactWords::from_sorted(["а", "б"]);
+        assert_eq!(all_lut.find(&format!("{}★", "а".repeat(34))), None);
+        assert_eq!(all_lut.find(&format!("{}в", "а".repeat(34))), None);
+        // Large table (>= 1024 entries) starting with empty string "" so first_block dir[0] and block hints are tested,
+        // including proper-prefix miss inside `find_in_block`.
+        let mut big_words: Vec<String> = Vec::with_capacity(1100);
+        big_words.push(String::new());
+        for idx in 0..1099 {
+            big_words.push(format!("w{idx:04}zz"));
+        }
+        let big = CompactWords::from_sorted(big_words.iter().map(String::as_str));
+        let hints = big.build_block_hints().expect("big table builds hints");
+        assert_eq!(big.find_with_hints("", &hints), Some(0));
+        assert_eq!(big.find_with_hints("w0500zz", &hints), Some(501));
+        assert_eq!(big.find_with_hints("w0500z", &hints), None);
+        assert_eq!(big.find_in_block(1, b"w0016z"), None);
+        assert_eq!(big.find_with_hints("w0001", &hints), None);
+        // Values::from_slice where non_majority * 2 < len but sparse_bytes >= len * 2 (many apart values -> Compact).
+        let mut dense_apart: Vec<(String, i64)> = Vec::new();
+        for idx in 0..70 {
+            let val = if idx < 25 { 100_000 + idx } else { 1 };
+            dense_apart.push((format!("k{idx:03}"), val));
+        }
+        let tbl = WordTable::from_pairs(dense_apart.iter().map(|(k, v)| (k.as_str(), *v)));
+        assert_eq!(tbl.get("k000"), Some(100_000));
+        assert_eq!(tbl.get("k060"), Some(1));
+        let mut wl = WordList::new();
+        wl.push("abc");
+        assert_eq!(wl.arena_bytes(), 3);
     }
 }

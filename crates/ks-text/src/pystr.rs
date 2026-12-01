@@ -105,6 +105,16 @@ pub fn upper(s: &str) -> String {
     out
 }
 
+/// `str.casefold()` without allocating when `s` is already lowercase ASCII or Russian Cyrillic.
+#[must_use]
+pub fn casefold_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.chars().all(|c| (c.is_ascii() && !c.is_ascii_uppercase()) || ('а'..='я').contains(&c) || c == 'ё') {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(casefold(s))
+    }
+}
+
 /// `str.casefold()`.
 #[must_use]
 pub fn casefold(s: &str) -> String {

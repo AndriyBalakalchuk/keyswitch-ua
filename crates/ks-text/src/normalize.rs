@@ -95,10 +95,27 @@ pub fn nfd(s: &str) -> String {
     decomposed(s).into_iter().collect()
 }
 
-/// `unicodedata.normalize("NFC", s)`. Everything below U+0300 is already in NFC.
+/// True for characters closed under NFC with canonical combining class 0 (ASCII, Latin-1/Extended below U+0300, and
+/// standard Russian Cyrillic letters `А..=я`, `Ё`, `ё`).
+#[inline]
+fn is_fast_nfc_char(c: char) -> bool {
+    c.to::<u32>() < 0x300 || matches!(c, 'А'..='я' | 'Ё' | 'ё')
+}
+
+/// `unicodedata.normalize("NFC", s)` without allocating when `s` is already in NFC.
+#[must_use]
+pub fn nfc_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.chars().all(is_fast_nfc_char) {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(nfc(s))
+    }
+}
+
+/// `unicodedata.normalize("NFC", s)`. Everything below U+0300 and standard Russian Cyrillic is already in NFC.
 #[must_use]
 pub fn nfc(s: &str) -> String {
-    if s.chars().all(|c| c.to::<u32>() < 0x300) {
+    if s.chars().all(is_fast_nfc_char) {
         return s.to_string();
     }
     let mut out: Vec<char> = Vec::with_capacity(s.len());

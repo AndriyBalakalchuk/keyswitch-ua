@@ -29,7 +29,7 @@
 use ks_cast::To as _;
 use crate::constants::{ORTHO_FEATURE_ARTIFACT_SCHEMA_VERSION, ORTHO_EXTRA_KEY_ARTIFACT_SCHEMA_VERSION, ORTHO_STRETCH_ARTIFACT_SCHEMA_VERSION, ORTHO_REPLACEMENT_ARTIFACT_SCHEMA_VERSION, ORTHO_PLAUSIBILITY_ARTIFACT_SCHEMA_VERSION, CONTEXT_TYPO_MIN_CHARACTERS, ACRONYM_MIN_LETTERS, ORTHO_CHANNEL_MAX_GRAMS, ORTHO_ARTIFACT_MAX_BYTES, ORTHO_MIN_ORDER, ORTHO_MAX_ORDER, ORTHO_MAX_SCALE, ORTHO_MAX_MINIMUM_LENGTH_CHARACTERS, ORTHO_MIN_COLLAPSED_RUN, ORTHO_MIN_STRETCH_RUN};
 use crate::load_error::{json_text, read_limited, LoadError};
-use crate::packed_grams::GramTable;
+use crate::packed_grams::{GramTable, RawInts};
 use crate::pysum::py_sum;
 use crate::resources::Resources;
 use crate::tables::WordList;
@@ -350,6 +350,18 @@ impl Channel {
     /// log P(keys) with an explicit boundary, so length is scored honestly.
     #[must_use]
     pub fn score(&self, keys: &str) -> f64 {
+        const STACK_CAP: usize = 64;
+        if keys.len() + self.order <= STACK_CAP {
+            let mut stack = [BOS; STACK_CAP];
+            let mut len = self.order - 1;
+            for c in keys.chars() {
+                stack[len] = c;
+                len += 1;
+            }
+            stack[len] = EOS;
+            len += 1;
+            return py_sum(stack[..len].windows(self.order).map(|gram| self.conditional(gram)));
+        }
         let mut padded: Vec<char> = Vec::with_capacity(keys.len() + self.order);
         padded.resize(self.order - 1, BOS);
         padded.extend(keys.chars());
@@ -398,31 +410,32 @@ fn weight<E: de::Error>(value: IntValue) -> Result<i32, E> {
     i32::try_from(value.0).map_err(|_| E::custom("invalid orthotactic weight"))
 }
 
-struct IntList(Vec<i32>);
+struct IntListSeed(usize);
 
-impl<'de> de::Deserialize<'de> for IntList {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ListVisitor;
+impl<'de> DeserializeSeed<'de> for IntListSeed {
+    type Value = RawInts;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<RawInts, D::Error> {
+        struct ListVisitor(usize);
         impl<'de> Visitor<'de> for ListVisitor {
-            type Value = IntList;
+            type Value = RawInts;
             #[cfg_attr(coverage_nightly, coverage(off))] // The wording of a type error, which the program replaces with its own.
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a list of integers")
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<IntList, A::Error> {
-                let mut values = Vec::new();
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<RawInts, A::Error> {
+                let mut values = RawInts::with_capacity(self.0);
                 while let Some(value) = seq.next_element::<IntValue>()? {
                     values.push(weight::<A::Error>(value)?);
                 }
-                Ok(IntList(values))
+                Ok(values)
             }
         }
-        deserializer.deserialize_any(ListVisitor)
+        deserializer.deserialize_any(ListVisitor(self.0))
     }
 }
 
 /// `[name, value]` of a backoff list, appended to the two lists.
-struct BackoffEntry<'a>(&'a mut WordList, &'a mut Vec<i32>);
+struct BackoffEntry<'a>(&'a mut WordList, &'a mut RawInts);
 
 impl<'de> DeserializeSeed<'de> for BackoffEntry<'_> {
     type Value = ();
@@ -472,7 +485,7 @@ impl Visitor<'_> for PushText<'_> {
     }
 }
 
-struct BackoffList(WordList, Vec<i32>);
+struct BackoffList(WordList, RawInts);
 
 impl<'de> de::Deserialize<'de> for BackoffList {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -484,7 +497,7 @@ impl<'de> de::Deserialize<'de> for BackoffList {
                 f.write_str("a backoff list")
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<BackoffList, A::Error> {
-                let (mut names, mut values) = (WordList::new(), Vec::new());
+                let (mut names, mut values) = (WordList::new(), RawInts::with_capacity(0));
                 while seq.next_element_seed(BackoffEntry(&mut names, &mut values))?.is_some() {}
                 Ok(BackoffList(names, values))
             }
@@ -503,29 +516,44 @@ impl<'de> de::Deserialize<'de> for RawChannel {
                 f.write_str("invalid orthotactic channel")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RawChannel, A::Error> {
-                let (mut grams, mut logprob, mut backoff, mut uniform) = (None::<String>, None::<IntList>, None::<BackoffList>, None::<IntValue>);
+                let mut grams: Option<String> = None;
+                let mut logprob: Option<RawInts> = None;
+                let mut table: Option<GramTable> = None;
+                let mut backoff: Option<GramTable> = None;
+                let mut uniform: Option<IntValue> = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
-                        "grams" => grams = Some(map.next_value()?),
-                        "logprob" => logprob = Some(map.next_value()?),
-                        "backoff" => backoff = Some(map.next_value()?),
+                        "grams" => {
+                            grams = Some(map.next_value()?);
+                            table = None;
+                        }
+                        "logprob" => {
+                            let expected = grams.as_ref().map_or(0, |g| if g.is_empty() { 0 } else { g.bytes().filter(|&b| b == b'\n').count() + 1 });
+                            logprob = Some(map.next_value_seed(IntListSeed(expected))?);
+                            table = None;
+                        }
+                        "backoff" => {
+                            // Compact the backoff list immediately so it is never held in memory alongside `grams` and `logprob`.
+                            let raw_backoff: BackoffList = map.next_value()?;
+                            backoff = Some(GramTable::from_raw_ints(raw_backoff.0.iter(), &raw_backoff.1));
+                        }
                         "uniform" => uniform = Some(map.next_value()?),
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
                     }
+                    if let (Some(g), Some(lp)) = (grams.as_ref(), logprob.as_ref()) {
+                        let names = if g.is_empty() { 0 } else { g.split('\n').count() };
+                        if names != lp.len() || names > ORTHO_CHANNEL_MAX_GRAMS {
+                            return Err(de::Error::custom("orthotactic channel is inconsistent"));
+                        }
+                        let g = grams.take().expect("checked");
+                        let lp = logprob.take().expect("checked");
+                        table = Some(GramTable::from_owned_lines(g, lp));
+                    }
                 }
                 let invalid = || <A::Error as de::Error>::custom("invalid orthotactic channel");
-                let (grams, logprob, backoff, uniform) =
-                    (grams.ok_or_else(invalid)?, logprob.ok_or_else(invalid)?, backoff.ok_or_else(invalid)?, uniform.ok_or_else(invalid)?);
-                let names = if grams.is_empty() { 0 } else { grams.split('\n').count() };
-                if names != logprob.0.len() || names > ORTHO_CHANNEL_MAX_GRAMS {
-                    return Err(de::Error::custom("orthotactic channel is inconsistent"));
-                }
-                let table = if grams.is_empty() { GramTable::from_raw(std::iter::empty(), &[]) } else { GramTable::from_raw(grams.split('\n'), &logprob.0) };
-                drop(grams);
-                drop(logprob);
-                let backoff = GramTable::from_raw(backoff.0.iter(), &backoff.1);
+                let (table, backoff, uniform) = (table.ok_or_else(invalid)?, backoff.ok_or_else(invalid)?, uniform.ok_or_else(invalid)?);
                 Ok(RawChannel { logprob: table, backoff, uniform: uniform.0 })
             }
         }
@@ -619,10 +647,7 @@ fn int_like(value: &Value) -> Option<i64> {
 
 /// `type(value) is int`.
 fn strict_int(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(number) => number.as_i64(),
-        Value::Null | Value::Bool(_) | Value::String(_) | Value::Array(_) | Value::Object(_) => None,
-    }
+    value.as_i64()
 }
 
 /// The value of `schema_version` when it equals a whole number in Python: `5`, `5.0` and, for 1, `true`.
@@ -1017,22 +1042,35 @@ impl OrthoModel {
         let ratio = target_logprob - source_logprob;
         let mut features = 0.0;
         if let Some(weights) = &self.features {
-            let mut values = self.feature_values(featured, source, known, shape);
+            let identifier = self.identifier();
+            let tf = match known {
+                Some(known) => token_features(featured, source, &**identifier, known, shape, self.hyphens, &self.compound_min_letters),
+                None => token_features(featured, source, &**identifier, &**self.known(), shape, self.hyphens, &self.compound_min_letters),
+            };
             let positions = (pystr::len(featured) + 1).to::<f64>();
-            if let Some(centres) = &self.centres {
-                let plausibility = source_logprob / positions - centres.get(source);
-                values.insert(CONTINUOUS_FEATURE, plausibility);
-                // A gated feature is evidence only for a reading that is noise in the layout typed.
-                for &name in &self.gated {
-                    if plausibility >= 0.0 {
-                        values.insert(name, 0.0);
+            let plausibility = self.centres.as_ref().map(|centres| source_logprob / positions - centres.get(source));
+            let target_plausibility = self.target_centres.as_ref().map(|centres| target_logprob / positions - centres.get(source));
+            let gate_zero = plausibility.is_some_and(|p| p >= 0.0);
+            features = py_sum(weights.get(source).iter().map(|&(name, weight)| {
+                let value = if gate_zero && self.gated.binary_search(&name).is_ok() {
+                    0.0
+                } else {
+                    match name {
+                        "ident" => tf.ident.to::<f64>(),
+                        "repeat" => tf.repeat.to::<f64>(),
+                        "parts_source" => tf.parts_source.to::<f64>(),
+                        "parts_target" => tf.parts_target.to::<f64>(),
+                        "dot_word" => tf.dot_word.to::<f64>(),
+                        "extra_key" => tf.extra_key.to::<f64>(),
+                        "source_word" => tf.source_word.to::<f64>(),
+                        "name_unknown" => tf.name_unknown.to::<f64>(),
+                        "target_unknown" => tf.target_unknown.to::<f64>(),
+                        CONTINUOUS_FEATURE => plausibility.expect("schema with source_plausibility carries centres"),
+                        _ => target_plausibility.expect("schema with target_plausibility carries target_centres"),
                     }
-                }
-            }
-            if let Some(centres) = &self.target_centres {
-                values.insert(TARGET_FEATURE, target_logprob / positions - centres.get(source));
-            }
-            features = py_sum(weights.get(source).iter().map(|&(name, weight)| weight * values[name]));
+                };
+                weight * value
+            }));
         }
         OrthoScore {
             ratio,

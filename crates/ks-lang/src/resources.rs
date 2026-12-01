@@ -106,7 +106,8 @@ impl Resources {
                     let _one_at_a_time = self.opening_speller.lock().expect("the lock is not poisoned");
                     (self.spellers)(locale)
                 };
-                let (tables, plain) = LanguageModel::load_tables_with_plain(locale, words.iter(), &self.model_roots());
+                let (tables, plain) = LanguageModel::load_tables_with_sorted_extra(locale, &words, &self.model_roots());
+                drop(words);
                 let same = plain == tables.frequencies;
                 let model = Arc::new(LanguageModel::new(locale, tables.frequencies, &tables.source, tables.bigrams, speller));
                 let plain_arc = if same { model.frequencies.clone() } else { Arc::new(plain) };
@@ -193,7 +194,7 @@ impl Resources {
     pub fn engine_dictionaries(&self) -> KnownWord {
         let model = |locale: &str| self.engine_language_model(locale).expect("the packaged lexicon supplement is well formed");
         let (en, ru) = (model(LOCALES[0].1), model(LOCALES[1].1));
-        Arc::new(move |script, word| if script == "en" { en.score(word).known } else { ru.score(word).known })
+        Arc::new(move |script, word| if script == "en" { en.is_known(word) } else { ru.is_known(word) })
     }
 
     /// `OrthoModel.try_load()`: the model and its version, or nothing and why. Not cached: `ContextPolicy` keeps it.

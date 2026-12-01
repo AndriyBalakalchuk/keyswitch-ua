@@ -8,10 +8,11 @@
 //!
 //! The file is 3.8 MB of 196 000 words; a visitor writes them straight into one arena.
 
+use ks_cast::To as _;
 use crate::constants::LEXICON_SUPPLEMENT_MAX_BYTES;
 use crate::load_error::{json_text, py_equals_int, read_all, LoadError};
 use crate::tables::WordList;
-use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::fmt;
 use std::path::Path;
@@ -70,12 +71,7 @@ impl<'de> de::Deserialize<'de> for RawWords {
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<RawWords, A::Error> {
                 let mut list = WordList::with_capacity(seq.size_hint().unwrap_or(0), 0);
                 let mut only_strings = true;
-                while let Some(element) = seq.next_element::<Element<'_>>()? {
-                    match element {
-                        Element::Text(text) => list.push(&text),
-                        Element::Other => only_strings = false,
-                    }
-                }
+                while seq.next_element_seed(PushWord { list: &mut list, only_strings: &mut only_strings })?.is_some() {}
                 Ok(RawWords { list: list.shrunk(), only_strings })
             }
         }
@@ -83,52 +79,59 @@ impl<'de> de::Deserialize<'de> for RawWords {
     }
 }
 
-/// One element of the list: a string, or anything else, which the entry check refuses.
-enum Element<'a> {
-    Text(std::borrow::Cow<'a, str>),
-    Other,
+/// Push a JSON string element directly into `list` without an intermediate `String` allocation.
+struct PushWord<'a> {
+    list: &'a mut WordList,
+    only_strings: &'a mut bool,
 }
 
-impl<'de> de::Deserialize<'de> for Element<'de> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ElementVisitor;
-        impl<'de> Visitor<'de> for ElementVisitor {
-            type Value = Element<'de>;
-            #[cfg_attr(coverage_nightly, coverage(off))] // The wording of a type error, which the program replaces with its own.
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a list element")
-            }
-            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Element<'de>, E> {
-                Ok(Element::Text(value.into()))
-            }
-            fn visit_str<E>(self, value: &str) -> Result<Element<'de>, E> {
-                Ok(Element::Text(value.to_string().into()))
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<Element<'de>, E> {
-                Ok(Element::Other)
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Element<'de>, E> {
-                Ok(Element::Other)
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Element<'de>, E> {
-                Ok(Element::Other)
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Element<'de>, E> {
-                Ok(Element::Other)
-            }
-            fn visit_unit<E>(self) -> Result<Element<'de>, E> {
-                Ok(Element::Other)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Element<'de>, A::Error> {
-                IgnoredAny.visit_seq(seq)?;
-                Ok(Element::Other)
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Element<'de>, A::Error> {
-                IgnoredAny.visit_map(map)?;
-                Ok(Element::Other)
-            }
-        }
-        deserializer.deserialize_any(ElementVisitor)
+impl<'de> DeserializeSeed<'de> for PushWord<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for PushWord<'_> {
+    type Value = ();
+    #[cfg_attr(coverage_nightly, coverage(off))] // The wording of a type error, which the program replaces with its own.
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a list element")
+    }
+    fn visit_str<E>(self, value: &str) -> Result<(), E> {
+        self.list.push(value);
+        Ok(())
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        *self.only_strings = false;
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        *self.only_strings = false;
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        *self.only_strings = false;
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        *self.only_strings = false;
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        *self.only_strings = false;
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        IgnoredAny.visit_seq(seq)?;
+        *self.only_strings = false;
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
+        IgnoredAny.visit_map(map)?;
+        *self.only_strings = false;
+        Ok(())
     }
 }
 
@@ -165,23 +168,31 @@ impl<'de> de::Deserialize<'de> for Supplement {
 ///
 /// A malformed supplement is an error, never a silent gap.
 pub fn supplement_words(resource_dir: &Path, locale: &str) -> Result<WordList, LoadError> {
+    use std::io::BufRead as _;
     let path = resource_dir.join(format!("lexicon-supplement-{locale}.json"));
     if !path.is_file() {
         return Ok(WordList::new());
     }
-    let raw = read_all(&path)?;
-    if raw.len() > LEXICON_SUPPLEMENT_MAX_BYTES {
+    let file = std::fs::File::open(&path).map_err(|error| LoadError::os(&error, &path))?;
+    if file.metadata().map_err(|error| LoadError::os(&error, &path))?.len() > LEXICON_SUPPLEMENT_MAX_BYTES.to::<u64>() {
         return Err(LoadError::value("lexicon supplement is too large"));
+    }
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    if reader.fill_buf().map_err(|error| LoadError::os(&error, &path))?.starts_with(b"\xef\xbb\xbf") {
+        reader.consume(3);
     }
     let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let invalid = || LoadError::value(format!("invalid lexicon supplement: {name}"));
-    let mut deserializer = serde_json::Deserializer::from_slice(json_text(&raw)?);
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
     let payload = match de::Deserialize::deserialize(&mut deserializer).and_then(|payload: Supplement| deserializer.end().map(|()| payload)) {
         Ok(payload) => payload,
-        Err(error) => return Err(LoadError::json(&error)),
+        Err(error) => {
+            let raw = read_all(&path)?;
+            let _ = json_text(&raw)?;
+            return Err(LoadError::json(&error));
+        }
     };
-    drop(raw);
-    let (Some(schema_version), Some(Value::String(found_locale)), Some(words)) = (&payload.schema_version, &payload.locale, payload.words) else {
+    let (Some(schema_version), Some(found_locale), Some(words)) = (&payload.schema_version, payload.locale.as_ref().and_then(|v| v.as_str()), payload.words) else {
         return Err(invalid());
     };
     if !py_equals_int(schema_version, 1) || found_locale != locale {
@@ -222,5 +233,16 @@ mod tests {
     fn no_file_is_no_words() {
         let words = supplement_words(Path::new("/nonexistent-ks-lang"), "ru_RU").unwrap();
         assert!(words.is_empty());
+        // UTF-8 BOM prefix is stripped cleanly during streaming deserialization.
+        let dir = std::env::temp_dir().join(format!("ks-supp-bom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("lexicon-supplement-ru_RU.json"),
+            "\u{feff}{\"schema_version\":1,\"locale\":\"ru_RU\",\"words\":[\"дом\",\"мир\"]}",
+        )
+        .unwrap();
+        let loaded = supplement_words(&dir, "ru_RU").unwrap();
+        assert_eq!(loaded.iter().collect::<Vec<_>>(), ["дом", "мир"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

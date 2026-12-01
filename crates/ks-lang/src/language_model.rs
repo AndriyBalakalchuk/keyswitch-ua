@@ -125,13 +125,37 @@ impl GramKey for u128 {
 
 enum GramKeys {
     Narrow(Vec<u32>),
+    /// 4-gram keys over a small alphabet (`base <= 64`): two leading codes index `starts`, and the two trailing 6-bit
+    /// codes are packed into 12 bits (1.5 bytes per entry).
+    Bucketed12 { base: usize, starts: Vec<u32>, keys: Vec<u8> },
     Wide(Vec<u128>),
 }
+
+/// Maximum `alphabet.len() + 1` whose 4-gram trailing codes pack into 12 bits (`2 * 6`).
+const GRAM_BUCKETED12_MAX_BASE: usize = 64;
+/// Minimum 4-gram count before bucketed 12-bit packing beats flat `Vec<u32>`.
+const GRAM_BUCKETED12_MIN_ENTRIES: usize = 1024;
+/// First code point covered by the direct Cyrillic lookup table in [`GramCounts`].
+const GRAM_CYRILLIC_LUT_BASE: usize = 0x0400;
+/// Length of the direct Cyrillic lookup table in [`GramCounts`].
+const GRAM_CYRILLIC_LUT_LEN: usize = 96;
+/// Stack buffer width for padded character codes in [`LanguageModel::raw_ngram_score_with_trigram_ratio`].
+const GRAM_STACK_CODES: usize = 64;
 
 /// Sentinel count slot for gram counts above `u16::MAX - 1`.
 const GRAM_COUNT_APART: u16 = u16::MAX;
 /// Upper code-point bound handled by the fast stack bitset in `GramCounts::build`.
 const GRAM_FAST_BITSET_LIMIT: usize = 0x8000;
+
+#[inline]
+fn pack12_get(bytes: &[u8], index: usize) -> u16 {
+    let base = (index / 2) * 3;
+    if index.is_multiple_of(2) {
+        (u16::from(bytes[base]) << 4) | (u16::from(bytes[base + 1]) >> 4)
+    } else {
+        (u16::from(bytes[base + 1] & 0x0F) << 8) | u16::from(bytes[base + 2])
+    }
+}
 
 /// One `Counter` of grams of an order: sorted keys and compact counts (`u16` plus rare `u32` overflow).
 struct GramCounter {
@@ -144,7 +168,7 @@ struct GramCounter {
 }
 
 impl GramCounter {
-    fn new<K: GramKey>(counted: HashMap<K, u32, BuildHasherDefault<MixHasher>>) -> Self {
+    fn new<K: GramKey>(counted: HashMap<K, u32, BuildHasherDefault<MixHasher>>, order: usize, base: Option<usize>) -> Self {
         let mut entries: Vec<(K, u32)> = counted.into_iter().collect();
         entries.sort_unstable();
         let total: u64 = entries.iter().map(|entry| u64::from(entry.1)).sum();
@@ -160,8 +184,37 @@ impl GramCounter {
             }
         }
         apart.shrink_to_fit();
+        let raw_keys = K::into_keys(entries.into_iter().map(|entry| entry.0).collect());
+        let keys = match (raw_keys, order, base) {
+            (GramKeys::Narrow(narrow), 4, Some(base)) if base <= GRAM_BUCKETED12_MAX_BASE && narrow.len() >= GRAM_BUCKETED12_MIN_ENTRIES => {
+                let buckets = base * base;
+                let mut starts = vec![0_u32; buckets + 1];
+                let mut packed = vec![0_u8; (narrow.len() * 3).div_ceil(2)];
+                for (pos, key) in narrow.into_iter().enumerate() {
+                    let c0 = ((key >> 24) & 0xFF).to::<usize>();
+                    let c1 = ((key >> 16) & 0xFF).to::<usize>();
+                    let c2 = ((key >> 8) & 0x3F).to::<u16>();
+                    let c3 = (key & 0x3F).to::<u16>();
+                    starts[c0 * base + c1 + 1] += 1;
+                    let code12 = (c2 << 6) | c3;
+                    let at = (pos / 2) * 3;
+                    if pos.is_multiple_of(2) {
+                        packed[at] = (code12 >> 4).to::<u8>();
+                        packed[at + 1] = ((code12 & 0x0F) << 4).to::<u8>();
+                    } else {
+                        packed[at + 1] |= (code12 >> 8).to::<u8>();
+                        packed[at + 2] = (code12 & 0xFF).to::<u8>();
+                    }
+                }
+                for bucket in 0..buckets {
+                    starts[bucket + 1] += starts[bucket];
+                }
+                GramKeys::Bucketed12 { base, starts, keys: packed }
+            }
+            (other, _, _) => other,
+        };
         GramCounter {
-            keys: K::into_keys(entries.iter().map(|entry| entry.0).collect()),
+            keys,
             counts,
             apart,
             total,
@@ -182,6 +235,27 @@ impl GramCounter {
                 }
                 keys.binary_search(&codes.iter().fold(0u32, |key, &code| key.pushed(code)))
             }
+            GramKeys::Bucketed12 { base, starts, keys } => {
+                if codes.contains(&0) {
+                    return 0;
+                }
+                let bucket = codes[0].to::<usize>() * *base + codes[1].to::<usize>();
+                let target = ((codes[2].to::<u16>()) << 6) | codes[3].to::<u16>();
+                let (mut low, mut high) = (starts[bucket].to::<usize>(), starts[bucket + 1].to::<usize>());
+                let mut result = Err(low);
+                while low < high {
+                    let middle = usize::midpoint(low, high);
+                    match pack12_get(keys, middle).cmp(&target) {
+                        std::cmp::Ordering::Less => low = middle + 1,
+                        std::cmp::Ordering::Greater => high = middle,
+                        std::cmp::Ordering::Equal => {
+                            result = Ok(middle);
+                            break;
+                        }
+                    }
+                }
+                result
+            }
             GramKeys::Wide(keys) => keys.binary_search(&codes.iter().fold(0u128, |key, &code| key.pushed(code))),
         };
         found.map_or(0, |index| match self.counts[index] {
@@ -194,10 +268,56 @@ impl GramCounter {
     }
 }
 
+/// Direct ASCII/Cyrillic code table for [`GramCounts`].
+struct GramLut {
+    ascii: [u8; 128],
+    cyrillic: [u8; GRAM_CYRILLIC_LUT_LEN],
+    all_in_lut: bool,
+    start_code: u32,
+    end_code: u32,
+}
+
+impl GramLut {
+    fn from_alphabet(chars: &[char]) -> Self {
+        let mut ascii = [0_u8; 128];
+        let mut cyrillic = [0_u8; GRAM_CYRILLIC_LUT_LEN];
+        let mut all_in_lut = true;
+        for (index, &c) in chars.iter().enumerate() {
+            let code = (index + 1).to::<u8>();
+            let cp = c.to::<usize>();
+            if cp < ascii.len() {
+                ascii[cp] = code;
+            } else if (GRAM_CYRILLIC_LUT_BASE..GRAM_CYRILLIC_LUT_BASE + GRAM_CYRILLIC_LUT_LEN).contains(&cp) {
+                cyrillic[cp - GRAM_CYRILLIC_LUT_BASE] = code;
+            } else {
+                all_in_lut = false;
+            }
+        }
+        let start_code = u32::from(ascii[usize::from(b'^')]);
+        let end_code = u32::from(ascii[usize::from(b'$')]);
+        GramLut { ascii, cyrillic, all_in_lut, start_code, end_code }
+    }
+
+    #[inline]
+    fn encode(&self, chars: &[char], c: char) -> u32 {
+        let cp = c.to::<usize>();
+        if cp < self.ascii.len() {
+            u32::from(self.ascii[cp])
+        } else if (GRAM_CYRILLIC_LUT_BASE..GRAM_CYRILLIC_LUT_BASE + GRAM_CYRILLIC_LUT_LEN).contains(&cp) {
+            u32::from(self.cyrillic[cp - GRAM_CYRILLIC_LUT_BASE])
+        } else if self.all_in_lut {
+            0
+        } else {
+            chars.binary_search(&c).map_or(0, |index| index.to::<u32>() + 1)
+        }
+    }
+}
+
 /// `gram_counts`: the counters of the orders 2, 3 and 4 and the alphabet their narrow keys are written in.
 struct GramCounts {
     /// Sorted; a character's code is its position plus one. `None` where the keys hold code points.
     alphabet: Option<Vec<char>>,
+    lut: Option<Box<GramLut>>,
     counters: [GramCounter; 3],
 }
 
@@ -291,17 +411,46 @@ impl GramCounts {
             }
         });
         let [second, third, fourth] = maps;
-        let counters = [GramCounter::new(second), GramCounter::new(third), GramCounter::new(fourth)];
-        GramCounts { alphabet, counters }
+        let base = alphabet.as_ref().map(|chars| chars.len() + 1);
+        let counters = [
+            GramCounter::new(second, LANGUAGE_MODEL_NGRAM_ORDERS[0], base),
+            GramCounter::new(third, LANGUAGE_MODEL_NGRAM_ORDERS[1], base),
+            GramCounter::new(fourth, LANGUAGE_MODEL_NGRAM_ORDERS[2], base),
+        ];
+        let lut = alphabet.as_deref().map(|chars| Box::new(GramLut::from_alphabet(chars)));
+        GramCounts { alphabet, lut, counters }
     }
 
-    fn padded_codes(&self, normalized: &str) -> Vec<u32> {
-        let encode = |c: char| encode_with(self.alphabet.as_deref(), c);
+    #[inline]
+    fn encode_char(&self, c: char) -> u32 {
+        match (&self.alphabet, &self.lut) {
+            (Some(chars), Some(lut)) => lut.encode(chars, c),
+            _ => c.to::<u32>(),
+        }
+    }
+
+    fn with_padded_codes<R>(&self, normalized: &str, f: impl FnOnce(&[u32]) -> R) -> R {
+        let (start_code, end_code) = match &self.lut {
+            Some(lut) => (lut.start_code, lut.end_code),
+            None => ('^'.to::<u32>(), '$'.to::<u32>()),
+        };
+        if normalized.len() + 2 <= GRAM_STACK_CODES {
+            let mut stack = [0_u32; GRAM_STACK_CODES];
+            stack[0] = start_code;
+            let mut len = 1;
+            for c in normalized.chars() {
+                stack[len] = self.encode_char(c);
+                len += 1;
+            }
+            stack[len] = end_code;
+            len += 1;
+            return f(&stack[..len]);
+        }
         let mut codes = Vec::with_capacity(normalized.len() + 2);
-        codes.push(encode('^'));
-        codes.extend(normalized.chars().map(encode));
-        codes.push(encode('$'));
-        codes
+        codes.push(start_code);
+        codes.extend(normalized.chars().map(|c| self.encode_char(c)));
+        codes.push(end_code);
+        f(&codes)
     }
 }
 
@@ -450,6 +599,25 @@ impl LanguageModel {
     /// Like [`Self::load_tables`], also returning the plain table (lexicon file plus fallback words, before `extra_words`)
     /// so `Resources` does not have to parse the ARPA file a second time for a plain prefix index.
     pub(crate) fn load_tables_with_plain<S: AsRef<str>, I: IntoIterator<Item = S>>(locale: &str, extra_words: I, roots: &[PathBuf]) -> (LexiconTables, WordTable) {
+        let mut normalized_extra = WordList::new();
+        for word in extra_words {
+            let first = Self::normalize_cow(word.as_ref());
+            if !first.is_empty() {
+                // Casefolding twice is not always the same as once, so re-normalize when the first pass changed text.
+                let second = match &first {
+                    Cow::Borrowed(same) => Cow::Borrowed(*same),
+                    Cow::Owned(changed) => Self::normalize_cow(changed),
+                };
+                normalized_extra.push(&second);
+            }
+        }
+        let normalized_extra = normalized_extra.sorted_unique();
+        Self::load_tables_with_sorted_extra(locale, &normalized_extra, roots)
+    }
+
+    /// Variant taking an already-validated sorted-unique normalized [`WordList`] (such as a packaged supplement),
+    /// avoiding a duplicate 4 MiB copy of the word list during startup.
+    pub(crate) fn load_tables_with_sorted_extra(locale: &str, normalized_extra: &WordList, roots: &[PathBuf]) -> (LexiconTables, WordTable) {
         let path = roots.iter().map(|root| root.join(format!("{locale}.lm"))).find(|path| path.is_file());
         let (base_frequencies, bigrams, source) = match path {
             Some(path) => {
@@ -467,23 +635,12 @@ impl LanguageModel {
         }
         let fallbacks = fallbacks.sorted_unique();
         let plain = base_frequencies.with_floor(&fallbacks, synthetic_frequency);
-        let mut normalized_extra = WordList::new();
-        for word in extra_words {
-            let first = Self::normalize_cow(word.as_ref());
-            if !first.is_empty() {
-                // Casefolding twice is not always the same as once, so re-normalize when the first pass changed text.
-                let second = match &first {
-                    Cow::Borrowed(same) => Cow::Borrowed(*same),
-                    Cow::Owned(changed) => Self::normalize_cow(changed),
-                };
-                normalized_extra.push(&second);
-            }
-        }
-        let normalized_extra = normalized_extra.sorted_unique();
+        drop(base_frequencies);
+        drop(fallbacks);
         let frequencies = if normalized_extra.is_empty() {
             plain.clone()
         } else {
-            plain.with_floor(&normalized_extra, synthetic_frequency)
+            plain.with_floor(normalized_extra, synthetic_frequency)
         };
         (LexiconTables { frequencies, bigrams, source }, plain)
     }
@@ -512,51 +669,63 @@ impl LanguageModel {
 
     /// `read_arpa`: the unigrams and bigrams of an ARPA file; both empty when it cannot be read.
     pub fn read_arpa(path: &Path) -> (WordTable, WordTable) {
-        let Ok(content) = std::fs::read(path) else {
+        use std::io::BufRead as _;
+        let Ok(file) = std::fs::File::open(path) else {
             return (WordTable::default(), WordTable::default());
         };
-        let text = String::from_utf8_lossy(&content);
+        let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        let mut raw_line = Vec::new();
         let (mut unigrams, mut bigrams) = (TableBuilder::new(), TableBuilder::new());
         let mut section = 0;
-        for line in universal_lines(&text) {
-            if line == r"\1-grams:" {
-                section = 1;
-                continue;
-            }
-            if line == r"\2-grams:" {
-                section = ARPA_BIGRAM_SECTION;
-                continue;
-            }
-            if line.starts_with('\\') {
-                section = 0;
-                continue;
-            }
-            if section == 0 || line.is_empty() {
-                continue;
-            }
-            let Some((count_text, payload)) = line.split_once(' ') else {
-                continue;
+        loop {
+            raw_line.clear();
+            let Ok(bytes) = reader.read_until(b'\n', &mut raw_line) else {
+                return (WordTable::default(), WordTable::default());
             };
-            if payload.starts_with('<') {
-                continue;
+            if bytes == 0 {
+                break;
             }
-            let Some(count) = py_int(count_text).map(count_value) else {
-                continue;
-            };
-            if section == 1 {
-                let token = Self::normalize_cow(payload);
-                if pystr::len(&token) >= LANGUAGE_MODEL_MIN_WORD_CHARACTERS {
-                    unigrams.push(&token, count);
+            let text = String::from_utf8_lossy(&raw_line);
+            for line in universal_lines(&text) {
+                if line == r"\1-grams:" {
+                    section = 1;
+                    continue;
                 }
-            } else {
-                // Section zero was skipped above and section one was handled by the preceding branch, so only
-                // bigrams remain here.
-                let Some((left, right)) = payload.split_once(' ') else {
+                if line == r"\2-grams:" {
+                    section = ARPA_BIGRAM_SECTION;
+                    continue;
+                }
+                if line.starts_with('\\') {
+                    section = 0;
+                    continue;
+                }
+                if section == 0 || line.is_empty() {
+                    continue;
+                }
+                let Some((count_text, payload)) = line.split_once(' ') else {
                     continue;
                 };
-                let (left, right) = (Self::normalize_cow(left), Self::normalize_cow(right));
-                if !left.is_empty() && !right.is_empty() {
-                    bigrams.push(&bigram_key(&left, &right), count);
+                if payload.starts_with('<') {
+                    continue;
+                }
+                let Some(count) = py_int(count_text).map(count_value) else {
+                    continue;
+                };
+                if section == 1 {
+                    let token = Self::normalize_cow(payload);
+                    if pystr::len(&token) >= LANGUAGE_MODEL_MIN_WORD_CHARACTERS {
+                        unigrams.push(&token, count);
+                    }
+                } else {
+                    // Section zero was skipped above and section one was handled by the preceding branch, so only
+                    // bigrams remain here.
+                    let Some((left, right)) = payload.split_once(' ') else {
+                        continue;
+                    };
+                    let (left, right) = (Self::normalize_cow(left), Self::normalize_cow(right));
+                    if !left.is_empty() && !right.is_empty() {
+                        bigrams.push(&bigram_key(&left, &right), count);
+                    }
                 }
             }
         }
@@ -590,34 +759,35 @@ impl LanguageModel {
     }
 
     fn raw_ngram_score_with_trigram_ratio(&self, normalized: &str) -> (f64, f64) {
-        let codes = self.gram_counts.padded_codes(normalized);
-        let mut order_scores = [0.0; 3];
-        let mut scored = 0;
-        let mut trigram_ratio = 0.0;
-        for (slot, &order) in LANGUAGE_MODEL_NGRAM_ORDERS.iter().enumerate() {
-            // A token too short for an order has no grams of it, and the order is left out.
-            if codes.len() < order {
-                continue;
+        self.gram_counts.with_padded_codes(normalized, |codes| {
+            let mut order_scores = [0.0; 3];
+            let mut scored = 0;
+            let mut trigram_ratio = 0.0;
+            for (slot, &order) in LANGUAGE_MODEL_NGRAM_ORDERS.iter().enumerate() {
+                // A token too short for an order has no grams of it, and the order is left out.
+                if codes.len() < order {
+                    continue;
+                }
+                let counter = &self.gram_counts.counters[slot];
+                let grams = codes.windows(order);
+                let count = grams.len();
+                if order == LANGUAGE_MODEL_TRIGRAM_ORDER {
+                    let mut hits = 0usize;
+                    order_scores[scored] = py_sum(grams.map(|gram| {
+                        let freq = counter.get(gram);
+                        if freq != 0 {
+                            hits += 1;
+                        }
+                        ((f64::from(freq) + LANGUAGE_MODEL_GRAM_SMOOTHING) / counter.denominator).ln()
+                    })) / count.to::<f64>();
+                    trigram_ratio = hits.to::<f64>() / count.to::<f64>();
+                } else {
+                    order_scores[scored] = py_sum(grams.map(|gram| ((f64::from(counter.get(gram)) + LANGUAGE_MODEL_GRAM_SMOOTHING) / counter.denominator).ln())) / count.to::<f64>();
+                }
+                scored += 1;
             }
-            let counter = &self.gram_counts.counters[slot];
-            let grams = codes.windows(order);
-            let count = grams.len();
-            if order == LANGUAGE_MODEL_TRIGRAM_ORDER {
-                let mut hits = 0usize;
-                order_scores[scored] = py_sum(grams.map(|gram| {
-                    let freq = counter.get(gram);
-                    if freq != 0 {
-                        hits += 1;
-                    }
-                    ((f64::from(freq) + LANGUAGE_MODEL_GRAM_SMOOTHING) / counter.denominator).ln()
-                })) / count.to::<f64>();
-                trigram_ratio = hits.to::<f64>() / count.to::<f64>();
-            } else {
-                order_scores[scored] = py_sum(grams.map(|gram| ((f64::from(counter.get(gram)) + LANGUAGE_MODEL_GRAM_SMOOTHING) / counter.denominator).ln())) / count.to::<f64>();
-            }
-            scored += 1;
-        }
-        (fmean(&order_scores[..scored]).unwrap_or(LANGUAGE_MODEL_EMPTY_TOKEN_SCORE), trigram_ratio)
+            (fmean(&order_scores[..scored]).unwrap_or(LANGUAGE_MODEL_EMPTY_TOKEN_SCORE), trigram_ratio)
+        })
     }
 
     fn raw_ngram_score_normalized(&self, normalized: &str) -> f64 {
@@ -665,6 +835,21 @@ impl LanguageModel {
             self.score(&shorter)
         });
         max_by_key_first(scores, |item| item.value).unwrap_or_else(|| self.score(""))
+    }
+
+    /// Whether `word` is known to this model (exact frequency entry or spell checker), identical to `score(word).known`
+    /// without computing character n-gram scores.
+    #[must_use]
+    pub fn is_known(&self, word: &str) -> bool {
+        let normalized = Self::normalize_cow(word);
+        if normalized.is_empty() {
+            return false;
+        }
+        let lexical_eligible = word.chars().all(|c| ucd::isalpha(c) || c == '\'' || c == '-');
+        if !lexical_eligible {
+            return false;
+        }
+        self.frequencies.get_or_zero(&normalized) != 0 || (pystr::isalpha(&normalized) && self.speller.check(&normalized))
     }
 
     /// Score a token.
@@ -877,5 +1062,16 @@ mod tests {
         let freqs = WordTable::from_pairs([(word, 10), ("abcd", 20)]);
         let model = LanguageModel::new("test", freqs, "test", WordTable::default(), LanguageModel::disabled_speller());
         assert!(model.score(word).known);
+        // Long word (> GRAM_STACK_CODES = 64 bytes) exercises heap fallback in `with_padded_codes`.
+        let long_word = "а".repeat(40);
+        let _ = model.score(&long_word);
+        // Directory path triggers `read_until` error path in `read_arpa`.
+        let (u, b) = LanguageModel::read_arpa(&std::env::temp_dir());
+        assert!(u.is_empty() && b.is_empty());
+        // Alphabet of > 64 chars (base > GRAM_BUCKETED12_MAX_BASE) keeps Narrow 4-grams unbucketed.
+        let wide_words: Vec<String> = (0x0100_u32..0x0145_u32).filter_map(char::from_u32).map(|c| format!("{c}abc")).collect();
+        let wide_freqs = WordTable::from_pairs(wide_words.iter().map(|w| (w.as_str(), 10)));
+        let wide_model = LanguageModel::new("test", wide_freqs, "test", WordTable::default(), LanguageModel::disabled_speller());
+        assert!(wide_model.score(&wide_words[0]).known);
     }
 }

@@ -239,16 +239,17 @@ fn extract_features_inner(
     let orders = validate_orders(ngram_orders)?;
     let dimension = dimension.to::<u64>();
 
-    let mut additions: Vec<(u64, f64)> = Vec::new();
+    let mut additions: Vec<(u64, f64)> = Vec::with_capacity(128);
     let mut fingerprints: Vec<u64> = Vec::new();
-    let mut add = |name: &str, value: f64, character: bool| {
+    let mut add_hashed = |hashed: u64, mem_hashed: u64, value: f64, character: bool| {
         if value == 0.0 {
             return;
         }
-        let (bucket, sign) = hashed_feature(name, dimension, hash_seed);
-        additions.push((bucket, value * sign.to::<f64>()));
+        let bucket = hashed & (dimension - 1);
+        let sign = if hashed & FEATURE_HASH_SIGN_BIT != 0 { -1.0 } else { 1.0 };
+        additions.push((bucket, value * sign));
         if compute_fingerprints && character {
-            fingerprints.push(fnv1a64(name, membership_seed));
+            fingerprints.push(mem_hashed);
         }
     };
 
@@ -257,23 +258,35 @@ fn extract_features_inner(
     let (original_length, alternative_length) = (pystr::len(&original), pystr::len(&alternative));
     let active_orders = orders.iter().filter(|&&order| (original_length + 2).to::<i64>() >= order || (alternative_length + 2).to::<i64>() >= order).count();
     let order_scale = 1.0 / active_orders.to::<f64>().sqrt();
-    add_character_features(&original, evidence.source_group, -order_scale, &orders, &mut add);
-    add_character_features(&alternative, evidence.target_group, order_scale, &orders, &mut add);
+    let mut scratch_bounded = String::with_capacity(original.len().max(alternative.len()) + 2);
+    let mut scratch_offsets = Vec::with_capacity(original_length.max(alternative_length) + 3);
+    add_character_features(
+        &original, evidence.source_group, -order_scale, &orders, hash_seed, membership_seed, compute_fingerprints,
+        &mut scratch_bounded, &mut scratch_offsets, &mut add_hashed,
+    );
+    add_character_features(
+        &alternative, evidence.target_group, order_scale, &orders, hash_seed, membership_seed, compute_fingerprints,
+        &mut scratch_bounded, &mut scratch_offsets, &mut add_hashed,
+    );
+
+    let mut add = |name: &str, value: f64| {
+        add_hashed(fnv1a64(name, hash_seed), 0, value, false);
+    };
 
     let direction = format!("{}>{}", group(evidence.source_group), group(evidence.target_group));
     let length_bucket = length_bucket(original_length.max(alternative_length));
     let trigger = evidence.trigger.as_str();
 
-    add("dense:length_delta", (alternative_length.to::<f64>() - original_length.to::<f64>()) / INTENT_RAW_TOKEN_MAX_CHARACTERS.to::<f64>(), false);
-    add(&format!("interaction:direction:{direction}:length:{length_bucket}"), 1.0, false);
-    add(&format!("interaction:trigger:{trigger}:length:{length_bucket}"), 1.0, false);
-    add(&format!("length:{length_bucket}"), 1.0, false);
-    add(&format!("direction:{direction}"), 1.0, false);
-    add(&format!("trigger:{trigger}"), 1.0, false);
+    add("dense:length_delta", (alternative_length.to::<f64>() - original_length.to::<f64>()) / INTENT_RAW_TOKEN_MAX_CHARACTERS.to::<f64>());
+    add(&format!("interaction:direction:{direction}:length:{length_bucket}"), 1.0);
+    add(&format!("interaction:trigger:{trigger}:length:{length_bucket}"), 1.0);
+    add(&format!("length:{length_bucket}"), 1.0);
+    add(&format!("direction:{direction}"), 1.0);
+    add(&format!("trigger:{trigger}"), 1.0);
 
     // A bucket adds up in the order the features were added (a stable sort keeps it).
     additions.sort_by_key(|item| item.0);
-    let mut values: Vec<(u32, f64)> = Vec::new();
+    let mut values: Vec<(u32, f64)> = Vec::with_capacity(additions.len());
     let mut last: Option<u64> = None;
     for (bucket, delta) in additions {
         match values.last_mut() {
@@ -292,19 +305,36 @@ fn extract_features_inner(
     Ok(FeatureVector { values, character_fingerprints: fingerprints })
 }
 
-fn add_character_features(token: &str, group_number: i64, polarity: f64, orders: &[i64], add: &mut impl FnMut(&str, f64, bool)) {
-    let bounded = format!("^{token}$");
-    // Byte offsets of every code point, and the end: a slice of `order` characters is `offsets[i]..offsets[i + order]`.
-    let mut offsets: Vec<usize> = bounded.char_indices().map(|(offset, _)| offset).collect();
+#[expect(clippy::too_many_arguments, reason = "internal hot-path helper sharing scratch buffers and hash seeds")]
+fn add_character_features(
+    token: &str,
+    group_number: i64,
+    polarity: f64,
+    orders: &[i64],
+    hash_seed: u64,
+    membership_seed: u64,
+    compute_fingerprints: bool,
+    bounded: &mut String,
+    offsets: &mut Vec<usize>,
+    add_hashed: &mut impl FnMut(u64, u64, f64, bool),
+) {
+    bounded.clear();
+    bounded.push('^');
+    bounded.push_str(token);
+    bounded.push('$');
+    offsets.clear();
+    offsets.extend(bounded.char_indices().map(|(offset, _)| offset));
     offsets.push(bounded.len());
     let length = offsets.len() - 1;
+    let mut prefix = String::with_capacity(20);
+    let mut counts: Vec<(&str, u64)> = Vec::new();
     for &order in orders {
         let order = order.to::<usize>();
         if length < order {
             continue;
         }
         // Counter(...): first occurrence first. Tokens are bounded to at most 64 chars, so a small flat scan beats a HashMap.
-        let mut counts: Vec<(&str, u64)> = Vec::with_capacity(length + 1 - order);
+        counts.clear();
         for start in 0..=(length - order) {
             let gram = bounded.get(offsets[start]..offsets[start + order]).unwrap_or_default();
             if let Some(entry) = counts.iter_mut().find(|entry| entry.0 == gram) {
@@ -315,13 +345,14 @@ fn add_character_features(token: &str, group_number: i64, polarity: f64, orders:
         }
         // math.sqrt of an exact integer.
         let norm = (counts.iter().map(|item| item.1 * item.1).sum::<u64>()).to::<f64>().sqrt();
-        let prefix = format!("char:g{}:n{}:", group(group_number), order);
-        let mut name = String::new();
-        for (gram, count) in counts {
-            name.clear();
-            name.push_str(&prefix);
-            name.push_str(gram);
-            add(&name, polarity * count.to::<f64>() / norm, true);
+        prefix.clear();
+        let _ = write!(&mut prefix, "char:g{}:n{}:", group(group_number), order);
+        let h_prefix = fnv1a64(&prefix, hash_seed);
+        let m_prefix = if compute_fingerprints { fnv1a64(&prefix, membership_seed) } else { 0 };
+        for &(gram, count) in &counts {
+            let hashed = fnv1a64(gram, h_prefix);
+            let mem_hashed = if compute_fingerprints { fnv1a64(gram, m_prefix) } else { 0 };
+            add_hashed(hashed, mem_hashed, polarity * count.to::<f64>() / norm, true);
         }
     }
 }
@@ -354,46 +385,122 @@ pub fn layout_direction(source_group: i64, target_group: i64) -> Result<LayoutDi
     }
 }
 
+/// Number of 64-bit bitmap words between rank checkpoints in [`SparseWeights`].
+const SPARSE_RANK_STRIDE_WORDS: usize = 4;
+/// Sentinel value inside `SparseWeights::values` indicating a weight outside `-127..=127` stored in `wide`.
+const WIDE_WEIGHT_SENTINEL: i8 = i8::MIN;
+
 /// The weights of the buckets with the zeros left out: a bit per bucket says whether its weight is other than zero,
-/// those weights lie in the order of their buckets, and the count of them before each word of bits finds a bucket's
-/// place among them. Two of three weights of the packaged model are zero: its two million buckets take 1.7 MiB so, and
-/// 4 MiB as the file holds them. A bucket answers the weight the file holds for it.
+/// non-zero weights inside `-127..=127` take one byte (`values`) and the rarer wider weights sit in `wide` indexed by
+/// a 256-bit `wide_mask` + `wide_before` popcnt table. Two of three weights of the packaged model are zero and 78% of
+/// the rest fit in one byte: its two million buckets take ~1.35 MiB instead of 4 MiB as stored, with O(1) popcnt rank.
 struct SparseWeights {
     present: Vec<u64>,
     before: Vec<u32>,
-    values: Vec<i16>,
+    values: Vec<i8>,
+    wide_mask: Vec<u64>,
+    wide_before: Vec<u32>,
+    wide: Vec<i16>,
+}
+
+struct SparseWeightsBuilder {
+    present: Vec<u64>,
+    before: Vec<u32>,
+    values: Vec<i8>,
+    wide_mask: Vec<u64>,
+    wide_before: Vec<u32>,
+    wide: Vec<i16>,
+    bucket: usize,
+}
+
+impl SparseWeightsBuilder {
+    fn new(dimension: usize) -> Self {
+        let word_bits = u64::BITS.to::<usize>();
+        let words = dimension.div_ceil(word_bits);
+        SparseWeightsBuilder {
+            present: vec![0_u64; words],
+            before: Vec::with_capacity(words.div_ceil(SPARSE_RANK_STRIDE_WORDS)),
+            values: Vec::new(),
+            wide_mask: Vec::new(),
+            wide_before: Vec::new(),
+            wide: Vec::new(),
+            bucket: 0,
+        }
+    }
+
+    fn push_chunk(&mut self, bytes: &[u8]) {
+        let word_bits = u64::BITS.to::<usize>();
+        let stride_bits = word_bits * SPARSE_RANK_STRIDE_WORDS;
+        for pair in bytes.as_chunks::<KSLM_WEIGHT_ENTRY_BYTES>().0 {
+            let bucket = self.bucket;
+            if bucket.is_multiple_of(stride_bits) {
+                self.before.push(self.values.len().to::<u32>());
+            }
+            let weight = i16::from_le_bytes(*pair);
+            if weight != 0 {
+                self.present[bucket / word_bits] |= 1_u64 << (bucket % word_bits);
+                let rank = self.values.len();
+                if rank.is_multiple_of(stride_bits) {
+                    self.wide_before.push(self.wide.len().to::<u32>());
+                }
+                if rank.is_multiple_of(word_bits) {
+                    self.wide_mask.push(0);
+                }
+                if (-127..=127).contains(&weight) {
+                    self.values.push(weight.to::<i8>());
+                } else {
+                    self.wide_mask[rank / word_bits] |= 1_u64 << (rank % word_bits);
+                    self.values.push(WIDE_WEIGHT_SENTINEL);
+                    self.wide.push(weight);
+                }
+            }
+            self.bucket += 1;
+        }
+    }
+
+    fn finish(mut self) -> SparseWeights {
+        self.values.shrink_to_fit();
+        self.wide_mask.shrink_to_fit();
+        self.wide_before.shrink_to_fit();
+        self.wide.shrink_to_fit();
+        SparseWeights {
+            present: self.present,
+            before: self.before,
+            values: self.values,
+            wide_mask: self.wide_mask,
+            wide_before: self.wide_before,
+            wide: self.wide,
+        }
+    }
+}
+
+#[inline]
+fn bitmap_rank(words: &[u64], before: &[u32], index: usize) -> usize {
+    let word_bits = u64::BITS.to::<usize>();
+    let (word, bit) = (index / word_bits, index % word_bits);
+    let base = word & !(SPARSE_RANK_STRIDE_WORDS - 1);
+    let mut rank = before[word / SPARSE_RANK_STRIDE_WORDS].to::<usize>();
+    for &prev in &words[base..word] {
+        rank += prev.count_ones().to::<usize>();
+    }
+    rank + (words[word] & ((1_u64 << bit) - 1)).count_ones().to::<usize>()
 }
 
 impl SparseWeights {
-    /// The weights of a payload that opens with `dimension` little-endian `i16`s.
-    fn new(payload: &[u8], dimension: usize) -> SparseWeights {
-        let word_bits = u64::BITS.to::<usize>();
-        let mut present = vec![0_u64; dimension.div_ceil(word_bits)];
-        let mut before = Vec::with_capacity(present.len());
-        let mut values = Vec::new();
-        for (bucket, bytes) in payload[..dimension * KSLM_WEIGHT_ENTRY_BYTES].as_chunks::<KSLM_WEIGHT_ENTRY_BYTES>().0.iter().enumerate() {
-            if bucket % word_bits == 0 {
-                before.push(values.len().to::<u32>());
-            }
-            let weight = i16::from_le_bytes(*bytes);
-            if weight != 0 {
-                present[bucket / word_bits] |= 1 << (bucket % word_bits);
-                values.push(weight);
-            }
-        }
-        values.shrink_to_fit();
-        SparseWeights { present, before, values }
-    }
-
     /// The weight of a bucket below the dimension.
+    #[inline]
     fn get(&self, bucket: usize) -> i16 {
         let word_bits = u64::BITS.to::<usize>();
         let (word, bit) = (bucket / word_bits, bucket % word_bits);
-        let bits = self.present[word];
-        if bits >> bit & 1 == 0 {
+        if (self.present[word] >> bit) & 1 == 0 {
             return 0;
         }
-        self.values[self.before[word].to::<usize>() + (bits & ((1 << bit) - 1)).count_ones().to::<usize>()]
+        let rank = bitmap_rank(&self.present, &self.before, bucket);
+        let small = self.values[rank];
+        if small != WIDE_WEIGHT_SENTINEL {
+            return i16::from(small);
+        }
+        self.wide[bitmap_rank(&self.wide_mask, &self.wide_before, rank)]
     }
 }
 
@@ -426,14 +533,22 @@ pub struct LinearNgramModel {
 }
 
 impl LinearNgramModel {
-    /// `LinearNgramModel.load(path)`.
+    /// `LinearNgramModel.load(path)`: streams the container from disk so the full 4+ MiB file is never buffered at once.
     pub fn load(path: &Path) -> Result<LinearNgramModel, LoadError> {
-        decode_container(read_bounded(path)?, Some(path.to_path_buf()))
+        let file = std::fs::File::open(path).map_err(|error| LoadError::os(&error, path))?;
+        let length = file.metadata().map_err(|error| LoadError::os(&error, path))?.len();
+        if length > KSLM_MAX_CONTAINER_BYTES.to::<u64>() {
+            return Err(format_error("KSLM file exceeds size limit"));
+        }
+        let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        decode_reader(&mut reader, length.to::<usize>(), Some(path.to_path_buf()), |error| LoadError::os(&error, path))
     }
 
     /// `_decode_container(data, source_path)`.
     pub fn from_bytes(data: Vec<u8>, source_path: Option<PathBuf>) -> Result<LinearNgramModel, LoadError> {
-        decode_container(data, source_path)
+        let length = data.len();
+        let mut cursor = std::io::Cursor::new(data);
+        decode_reader(&mut cursor, length, source_path, |error| format_error(error.to_string()))
     }
 
     /// `metadata`: training diagnostics, parsed from the manifest on demand.
@@ -562,21 +677,7 @@ fn as_format(error: LoadError) -> LoadError {
     format_error(error.message)
 }
 
-fn read_bounded(path: &Path) -> Result<Vec<u8>, LoadError> {
-    use std::io::Read;
-    let maximum = KSLM_MAX_CONTAINER_BYTES;
-    let file = std::fs::File::open(path).map_err(|error| LoadError::os(&error, path))?;
-    let hint = file.metadata().map_or(0, |meta| meta.len().to::<usize>()).min(maximum) + 1;
-    let mut data = Vec::with_capacity(hint);
-    file.take(maximum.to::<u64>() + 1).read_to_end(&mut data).map_err(|error| LoadError::os(&error, path))?;
-    if data.len() > maximum {
-        return Err(format_error("KSLM file exceeds size limit"));
-    }
-    Ok(data)
-}
-
-/// `zlib.crc32`.
-pub fn crc32(data: &[u8]) -> u32 {
+fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
         let mut table = [0u32; 256];
@@ -589,7 +690,13 @@ pub fn crc32(data: &[u8]) -> u32 {
         }
         table
     });
-    !data.iter().fold(!0u32, |crc, &byte| table[((crc ^ u32::from(byte)) & 0xFF).to::<usize>()] ^ (crc >> 8))
+    data.iter().fold(crc, |acc, &byte| table[((acc ^ u32::from(byte)) & 0xFF).to::<usize>()] ^ (acc >> 8))
+}
+
+/// `zlib.crc32`.
+#[must_use]
+pub fn crc32(data: &[u8]) -> u32 {
+    !crc32_update(!0u32, data)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -599,19 +706,22 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
-}
-
-fn decode_container(data: Vec<u8>, source_path: Option<PathBuf>) -> Result<LinearNgramModel, LoadError> {
-    if data.len() < HEADER_SIZE {
+fn decode_reader(
+    reader: &mut impl std::io::Read,
+    total_len: usize,
+    source_path: Option<PathBuf>,
+    map_io: impl Fn(std::io::Error) -> LoadError,
+) -> Result<LinearNgramModel, LoadError> {
+    if total_len < HEADER_SIZE {
         return Err(format_error("truncated KSLM header"));
     }
-    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().expect("four bytes"));
-    let half = |at: usize| u16::from_le_bytes(data[at..at + 2].try_into().expect("two bytes"));
-    let (magic, schema, flags) = (&data[..4], half(4), half(6));
+    let mut header = [0_u8; HEADER_SIZE];
+    reader.read_exact(&mut header).map_err(&map_io)?;
+    let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().expect("four bytes"));
+    let half = |at: usize| u16::from_le_bytes(header[at..at + 2].try_into().expect("two bytes"));
+    let (magic, schema, flags) = (&header[..4], half(4), half(6));
     let (manifest_length, payload_length, payload_crc) = (word(8).to::<usize>(), word(12).to::<usize>(), word(16));
-    let manifest_digest = &data[20..52];
+    let manifest_digest = &header[20..52];
     if magic != MAGIC {
         return Err(format_error("invalid KSLM magic"));
     }
@@ -627,17 +737,13 @@ fn decode_container(data: Vec<u8>, source_path: Option<PathBuf>) -> Result<Linea
     if payload_length == 0 || payload_length > KSLM_MAX_PAYLOAD_BYTES {
         return Err(format_error("invalid KSLM payload length"));
     }
-    if data.len() != HEADER_SIZE + manifest_length + payload_length {
+    if total_len != HEADER_SIZE + manifest_length + payload_length {
         return Err(format_error("KSLM file length does not match header"));
     }
-    let (manifest_start, payload_start) = (HEADER_SIZE, HEADER_SIZE + manifest_length);
-    let manifest_bytes = &data[manifest_start..payload_start];
-    let payload = &data[payload_start..];
-    if Sha256::digest(manifest_bytes).as_slice() != manifest_digest {
+    let mut manifest_bytes = vec![0_u8; manifest_length];
+    reader.read_exact(&mut manifest_bytes).map_err(&map_io)?;
+    if Sha256::digest(&manifest_bytes).as_slice() != manifest_digest {
         return Err(format_error("KSLM manifest checksum mismatch"));
-    }
-    if crc32(payload) != payload_crc {
-        return Err(format_error("KSLM payload CRC32 mismatch"));
     }
     let Manifest {
         dimension,
@@ -652,24 +758,66 @@ fn decode_container(data: Vec<u8>, source_path: Option<PathBuf>) -> Result<Linea
         veto_threshold,
         threshold_logits,
         payload_sha,
-    } = read_manifest(manifest_bytes)?;
-    if sha256_hex(payload) != payload_sha {
+    } = read_manifest(&manifest_bytes)?;
+    let mut file_hasher = Sha256::new();
+    file_hasher.update(header);
+    file_hasher.update(&manifest_bytes);
+    let manifest = source_path.is_none().then_some(manifest_bytes);
+
+    let weights_bytes = dimension * KSLM_WEIGHT_ENTRY_BYTES;
+    let fingerprints_bytes = fingerprint_count * KSLM_FINGERPRINT_ENTRY_BYTES;
+    let shape_matches = payload_length == weights_bytes + fingerprints_bytes;
+
+    let mut payload_hasher = Sha256::new();
+    let mut running_crc = !0_u32;
+    let mut chunk = vec![0_u8; 64 * 1024];
+    let mut weights_builder = if shape_matches { Some(SparseWeightsBuilder::new(dimension)) } else { None };
+    let mut remaining = if shape_matches { weights_bytes } else { payload_length };
+    while remaining > 0 {
+        let take = remaining.min(chunk.len());
+        let slice = &mut chunk[..take];
+        reader.read_exact(slice).map_err(&map_io)?;
+        file_hasher.update(&*slice);
+        payload_hasher.update(&*slice);
+        running_crc = crc32_update(running_crc, slice);
+        if let Some(builder) = weights_builder.as_mut() {
+            builder.push_chunk(slice);
+        }
+        remaining -= take;
+    }
+    drop(chunk);
+
+    let mut fingerprints = Vec::with_capacity(if shape_matches { fingerprint_count } else { 0 });
+    let mut fingerprints_valid = true;
+    if shape_matches && fingerprint_count > 0 {
+        let mut fp_buf = vec![0_u8; fingerprints_bytes];
+        reader.read_exact(&mut fp_buf).map_err(&map_io)?;
+        file_hasher.update(&fp_buf);
+        payload_hasher.update(&fp_buf);
+        running_crc = crc32_update(running_crc, &fp_buf);
+        for bytes in fp_buf.as_chunks::<KSLM_FINGERPRINT_ENTRY_BYTES>().0 {
+            let entry = u64::from_le_bytes(*bytes);
+            if fingerprints.last().is_some_and(|&prev| prev >= entry) {
+                fingerprints_valid = false;
+            }
+            fingerprints.push(entry);
+        }
+    }
+
+    if !running_crc != payload_crc {
+        return Err(format_error("KSLM payload CRC32 mismatch"));
+    }
+    if hex(&payload_hasher.finalize()) != payload_sha {
         return Err(format_error("KSLM payload SHA256 mismatch"));
     }
-
-    if payload_length != dimension * KSLM_WEIGHT_ENTRY_BYTES + fingerprint_count * KSLM_FINGERPRINT_ENTRY_BYTES {
+    if !shape_matches {
         return Err(format_error("KSLM payload shape does not match dimension"));
     }
-    let fingerprints = &payload[dimension * KSLM_WEIGHT_ENTRY_BYTES..];
-    let entry = |index: usize| u64::from_le_bytes(fingerprints[index * 8..index * 8 + 8].try_into().expect("eight bytes"));
-    if (1..fingerprint_count).any(|index| entry(index - 1) >= entry(index)) {
+    if !fingerprints_valid {
         return Err(format_error("KSLM supported fingerprints must be sorted and unique"));
     }
-    let fingerprints: Vec<u64> = (0..fingerprint_count).map(entry).collect();
-    let weights = SparseWeights::new(payload, dimension);
-    let manifest = source_path.is_none().then(|| manifest_bytes.to_vec());
-
-    let checksum = sha256_hex(&data);
+    let weights = weights_builder.expect("shape matched").finish();
+    let checksum = hex(&file_hasher.finalize());
     let mut thresholds = [[0.0; 2]; 6];
     for (trigger, row) in threshold_logits.iter().enumerate() {
         for (direction, logit) in row.iter().enumerate() {
@@ -1388,7 +1536,7 @@ mod tests {
         assert!(load_resolved(Path::new("no-such-model.ksm")).is_err());
         let big = std::env::temp_dir().join(format!("ks-big-model-{}", std::process::id()));
         std::fs::write(&big, vec![0_u8; KSLM_MAX_CONTAINER_BYTES + 1]).unwrap();
-        assert!(read_bounded(&big).is_err());
+        assert!(LinearNgramModel::load(&big).is_err());
         std::fs::remove_file(big).unwrap();
     }
 
