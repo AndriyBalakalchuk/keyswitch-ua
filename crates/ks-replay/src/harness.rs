@@ -911,10 +911,7 @@ impl Bundle {
             root,
             debug,
         };
-        if bundle.prefix_model.as_ref().is_some_and(|model| model.needs_terms()) {
-            let warm = bundle.session("", 0, Vec::new());
-            bundle.give_back(warm);
-        }
+        bundle.warm_prefix_terms();
         Ok(bundle)
     }
 
@@ -947,6 +944,16 @@ impl Bundle {
     /// Another prefix model for the engines built after this: a replay of a candidate, or a test of a schema.
     pub fn set_prefix_model(&mut self, model: Option<Arc<VersionedPrefixModel>>) {
         self.prefix_model = model;
+        self.warm_prefix_terms();
+    }
+
+    /// A prefix model of schema four reads term lists: one engine builds them now, so that every fork of this bundle, and
+    /// every engine after, takes the same lists instead of building its own. Other schemas read none.
+    fn warm_prefix_terms(&mut self) {
+        if self.prefix_model.as_ref().is_some_and(|model| model.needs_terms()) {
+            let warm = self.session("", 0, Vec::new());
+            self.give_back(warm);
+        }
     }
 
     /// `Field(app, group, text)`: a new engine and a new clock over the shared models.

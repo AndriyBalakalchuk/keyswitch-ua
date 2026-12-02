@@ -8,10 +8,11 @@ use ks_text::json::{loads, Kept};
 use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeTuple};
 use serde::{Deserialize, Serialize, Serializer};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 const DEFAULT_PAUSE_DELAY_SECONDS: f64 = 0.7;
 // The field reader reads up to about 512 characters before the caret: a count from 500 on may be cut.
@@ -921,4 +922,152 @@ pub fn replay_with_bundle(bundle: &mut Bundle, battery: &Path, limit: Option<usi
         bundle.give_back(old.session);
     }
     ReplayReport { counts, errors, rows, openings }
+}
+
+/// Every battery replayed over the models `shared` holds, on `jobs` worker threads, in the order given. Each battery starts
+/// from a fork of its own, as a process of its own did: an engine keeps the rules it learns in its folder
+/// (`learning.json`), and a battery replayed after another on the same worker would type with the rules that one taught.
+#[must_use]
+pub fn replay_batteries(shared: &Bundle, batteries: &[(String, PathBuf)], jobs: usize) -> BTreeMap<String, ReplayReport> {
+    let next = AtomicUsize::new(0);
+    let reports = Mutex::new(BTreeMap::new());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.clamp(1, batteries.len().max(1)) {
+            let worker = shared.fork();
+            let (next, reports) = (&next, &reports);
+            scope.spawn(move || {
+                while let Some((name, battery)) = batteries.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let mut fresh = worker.fork();
+                    let report = replay_with_bundle(&mut fresh, battery, None);
+                    fresh.clean();
+                    reports.lock().unwrap_or_else(PoisonError::into_inner).insert(name.clone(), report);
+                }
+                worker.clean();
+            });
+        }
+    });
+    reports.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use serde::de::value::{BytesDeserializer, Error as ValueError};
+
+    /// A deserializer that hands its visitor `None`, as a format with optional values does and JSON never does.
+    struct NoneDeserializer;
+
+    impl<'de> Deserializer<'de> for NoneDeserializer {
+        type Error = ValueError;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_none()
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit unit_struct
+            newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    fn int(text: &str) -> i64 {
+        loads::<FlexInt>(text).expect("a value that reads as an integer").0
+    }
+
+    fn flag(text: &str) -> bool {
+        loads::<Truthy>(text).expect("a value that reads as a flag").0
+    }
+
+    fn edit(text: &str) -> Edit {
+        loads::<Edit>(text).expect("an edit")
+    }
+
+    #[test]
+    fn an_integer_is_read_as_python_int_reads_it() {
+        assert_eq!(int("7"), 7);
+        assert_eq!(int("-7"), -7);
+        assert_eq!(int("true"), 1);
+        assert_eq!(int("false"), 0);
+        // What `int(...)` would not take, or what is beyond a signed 64-bit integer, is zero.
+        assert_eq!(int("18446744073709551615"), 0);
+        assert_eq!(int("2.5"), 0);
+        assert_eq!(int(r#""12""#), 0);
+        assert_eq!(int("null"), 0);
+        assert_eq!(FlexInt::deserialize(NoneDeserializer).expect("none").0, 0);
+    }
+
+    #[test]
+    fn a_list_or_an_object_is_no_integer() {
+        for text in ["[1]", r#"{"a": 1}"#] {
+            let message = loads::<FlexInt>(text).err().expect("a refusal").to_string();
+            assert!(message.contains("an integer, bool or null"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_flag_is_read_as_python_bool_reads_it() {
+        assert!(flag("true") && !flag("false"));
+        assert!(flag("3") && flag("-3") && !flag("0"));
+        assert!(flag("18446744073709551615"));
+        assert!(flag("0.5") && !flag("0.0"));
+        assert!(flag(r#""x""#) && !flag(r#""""#));
+        assert!(!flag("null"));
+        assert!(!Truthy::deserialize(NoneDeserializer).expect("none").0);
+        assert!(flag("[0]") && !flag("[]"));
+        assert!(flag(r#"{"a": 0}"#) && !flag("{}"));
+    }
+
+    #[test]
+    fn a_flag_names_what_it_cannot_read() {
+        let bytes = BytesDeserializer::<ValueError>::new(b"x");
+        let message = Truthy::deserialize(bytes).err().expect("a refusal").to_string();
+        assert!(message.contains("any JSON value"), "{message}");
+        // A list or an object that breaks off in the middle is refused, not read as a flag.
+        assert!(loads::<Truthy>("[1 2]").is_err());
+        assert!(loads::<Truthy>(r#"{"a": 1 "b": 2}"#).is_err());
+    }
+
+    #[test]
+    fn a_backspace_carries_how_many_letters_it_tracked_and_a_level() {
+        assert!(matches!(edit(r#"["bs", 3, 2]"#), Edit::Bs { tracked: 3, level: Some(2) }));
+        // A flag counts as 0 or 1; a level of zero or less, or of another type, is none.
+        assert!(matches!(edit(r#"["bs", true, 0]"#), Edit::Bs { tracked: 1, level: None }));
+        assert!(matches!(edit(r#"["bs", false, true]"#), Edit::Bs { tracked: 0, level: None }));
+        // What is no integer is 0, and what is missing is none.
+        assert!(matches!(edit(r#"["bs", "x", "y"]"#), Edit::Bs { tracked: 0, level: None }));
+        assert!(matches!(edit(r#"["bs", 4.5, [1], 9]"#), Edit::Bs { tracked: 0, level: None }));
+        assert!(matches!(edit(r#"["bs", {"a": 1}]"#), Edit::Bs { tracked: 0, level: None }));
+        assert!(matches!(edit(r#"["bs"]"#), Edit::Bs { tracked: 0, level: None }));
+        // Whatever follows the three places is skipped.
+        assert!(matches!(edit(r#"["bs", 5, 1, 2, [3], {"a": 4}]"#), Edit::Bs { tracked: 5, level: Some(1) }));
+    }
+
+    #[test]
+    fn the_other_kinds_of_edit_are_read_by_their_name() {
+        assert!(matches!(edit(r#"["reopen", 4]"#), Edit::Reopen(4)));
+        assert!(matches!(edit(r#"["reopen", true]"#), Edit::Reopen(1)));
+        assert!(matches!(edit(r#"["reopen", "4"]"#), Edit::Reopen(0)));
+        assert!(matches!(edit(r#"["discard", "abc"]"#), Edit::Discard(text) if text == "abc"));
+        assert!(matches!(edit(r#"["discard", 5]"#), Edit::Discard(text) if text.is_empty()));
+        assert!(matches!(edit(r#"["inside", 2, 3]"#), Edit::Inside { head: 2, tail: 3 }));
+        assert!(matches!(edit(r#"["delete"]"#), Edit::Delete));
+    }
+
+    #[test]
+    fn an_edit_of_no_known_kind_is_another_edit() {
+        for text in ["[]", r#"["click"]"#, "[7, 1]", "[[1], 2]", r#"[{"a": 1}]"#, "[null]", "[2.5]", "[true]", "[18446744073709551615]"] {
+            assert!(matches!(edit(text), Edit::Other), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_edit_that_is_no_list_or_breaks_off_is_refused() {
+        let message = loads::<Edit>("1").err().expect("a refusal").to_string();
+        assert!(message.contains("an edit array"), "{message}");
+        // Broken off in the kind, in the first place, in the second, and in what follows them.
+        for text in ["[1 2]", r#"["bs" 1]"#, r#"["bs", 1 2]"#, r#"["bs", 1, 2 3]"#, r#"["bs", 1, 2, 3 4]"#] {
+            assert!(loads::<Edit>(text).is_err(), "{text}");
+        }
+    }
 }

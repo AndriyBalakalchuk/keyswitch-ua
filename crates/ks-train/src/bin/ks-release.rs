@@ -357,7 +357,8 @@ fn own_checks(root: &Path, options: &Options) -> Result<(), String> {
     run(root, "the boundary regressions", "dbus-run-session", &["--", &trainer, "engine", "boundary", "--tree", &tree, "--refresh-runtime"])?;
     run(root, "the prefix replay", "dbus-run-session", &["--", &trainer, "engine", "prefix", "--tree", &tree, "--refresh-runtime"])?;
     let (field_root, released) = (field_root.to_string_lossy().into_owned(), released.to_string_lossy().into_owned());
-    // The gate runs the replay beside it: both are built, so neither is left from an older tree.
+    // The gate replays every battery itself, each from a fork of its own over models loaded once: it is built here, so it
+    // is not left from an older tree.
     run(root, "the replay tools", "cargo", &["build", "--profile", "parity", "-p", "ks-replay", "--bins"])?;
     let gate = root.join("target/parity/field-gate").to_string_lossy().into_owned();
     run(root, "the owner's typing against the last release", &gate, &["--root", &field_root, "--released", &released])?;

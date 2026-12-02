@@ -152,14 +152,6 @@ fn what_it_reads_has_to_be_there() {
 }
 
 #[test]
-fn the_replay_program_beside_it_is_the_one_it_runs_by_default() {
-    let gate = gate();
-    gate.rows(&[row(0, "привет")], &[row(0, "привет")]);
-    let default = Command::new(env!("CARGO_BIN_EXE_field-gate")).arg("--root").arg(&gate.root).arg("--released").arg(&gate.released).arg("--manifest").arg(&gate.manifest).output().expect("it runs");
-    assert!(default.status.code() == Some(2) || default.status.code() == Some(0), "{}", said(&default));
-}
-
-#[test]
 fn a_verdict_converts_a_word_or_takes_it_out() {
     let gate = gate();
     gate.rows(&[row(0, "ghbdtn")], &[row(0, "привет")]);

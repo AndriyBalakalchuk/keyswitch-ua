@@ -41,21 +41,8 @@ const REASON_CODES: [&str; 10] = [
 ];
 const ERROR_EXIT_CODE: i32 = 2;
 
-/// One word of a battery as an engine typed it.
-#[derive(Clone)]
-struct Row {
-    stream: i64,
-    index: i64,
-    time: String,
-    typed: String,
-    other: String,
-    intended: String,
-    shown: String,
-    owner_labelled: bool,
-    version: String,
-    /// The word was asked about at a pause and typed on after it: left as typed it is right too.
-    waits: bool,
-}
+/// One word of a battery as an engine typed it: the row of a replay report, read from a file or replayed here.
+type Row = ks_replay::runner::ReplayRow;
 
 type Rows = BTreeMap<(i64, i64), Row>;
 type Verdicts = std::collections::HashMap<(String, i64, String), Value>;
@@ -85,11 +72,16 @@ fn read_rows(report: &Path) -> Rows {
             // A report of a replay script before waiting words had nine fields.
             waits: entry.get(9).and_then(Value::as_bool).unwrap_or(false),
         };
-        if rows.insert((row.stream, row.index), row).is_some() {
-            fail(format!("{name} holds one word twice"));
-        }
+        insert_row(&mut rows, row, &name);
     }
     rows
+}
+
+/// A word of a report among the others; `name` names the report that holds a word twice.
+fn insert_row(rows: &mut Rows, row: Row, name: &str) {
+    if rows.insert((row.stream, row.index), row).is_some() {
+        fail(format!("{name} holds one word twice"));
+    }
 }
 
 fn read_verdicts(path: &Path) -> Verdicts {
@@ -248,8 +240,10 @@ fn main() {
     let manifest_path = option(&arguments, "--manifest").map_or_else(|| root.join(".t/field/manifest.json"), PathBuf::from);
     let explicit_replay = option(&arguments, "--replay").map(PathBuf::from);
     let jobs: usize = option(&arguments, "--jobs").and_then(|text| text.parse().ok()).unwrap_or(4);
-    let speller = arguments.iter().any(|argument| argument == "--speller");
-    if speller && let Err(error) = ks_replay::harness::spellers_ready(&ks_hunspell::hunspell_speller(ks_config::history::data_dir())) {
+    let spellers = arguments.iter().any(|argument| argument == "--speller").then(|| ks_hunspell::hunspell_speller(ks_config::history::data_dir()));
+    if let Some(spellers) = &spellers
+        && let Err(error) = ks_replay::harness::spellers_ready(spellers)
+    {
         fail(format!("--speller: {error}"));
     }
     let text = std::fs::read_to_string(&manifest_path).unwrap_or_else(|_| fail(format!("no field manifest at {}: the batteries are not on this machine", manifest_path.display())));
@@ -268,7 +262,7 @@ fn main() {
     let mut released = BTreeMap::new();
     let mut candidate = BTreeMap::new();
     if let Some(replay) = explicit_replay {
-        let speller_arg = speller.then_some("--speller");
+        let speller_arg = spellers.is_some().then_some("--speller");
         let scratch = std::env::temp_dir().join(format!("field-gate-{}", std::process::id()));
         private_folder(&scratch).unwrap_or_else(|_| fail("no scratch folder"));
         let (next, failures) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
@@ -295,62 +289,27 @@ fn main() {
         }
         let _ = std::fs::remove_dir_all(&scratch);
     } else {
-        // Load every model once and replay all batteries in-process across worker threads sharing the same weights.
-        let shared = if speller {
-            ks_replay::harness::Bundle::with_speller(None, &ks_hunspell::hunspell_speller(ks_config::history::data_dir()))
-                .unwrap_or_else(|error| fail(format!("--speller: {error}")))
-        } else {
-            ks_replay::harness::Bundle::load(None)
+        // Every model loaded once and shared by the workers; each battery is replayed from a fork of its own, as a process
+        // of its own replayed it.
+        let shared = match &spellers {
+            Some(spellers) => ks_replay::harness::Bundle::with_speller(None, spellers).expect("the spellers were found ready above"),
+            None => ks_replay::harness::Bundle::load(None),
         };
-        let next = AtomicUsize::new(0);
-        let results: Mutex<BTreeMap<String, Rows>> = Mutex::new(BTreeMap::new());
-        let released_map: Mutex<BTreeMap<String, Rows>> = Mutex::new(BTreeMap::new());
-        std::thread::scope(|scope| {
-            // Read released reports concurrently while workers start replaying.
-            let released_ref = &released_map;
-            let batteries_ref = &batteries;
-            let released_dir = &released_folder;
-            scope.spawn(move || {
-                for (name, _) in batteries_ref {
-                    let rows = read_rows(&released_dir.join(format!("{name}.json")));
-                    released_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.clone(), rows);
-                }
-            });
-            let worker_count = jobs.max(1).min(batteries.len());
-            for _ in 0..worker_count {
-                let mut worker = shared.fork();
-                let next_ref = &next;
-                let results_ref = &results;
-                scope.spawn(move || {
-                    while let Some((name, battery)) = batteries_ref.get(next_ref.fetch_add(1, Ordering::SeqCst)) {
-                        let report = ks_replay::runner::replay_with_bundle(&mut worker, battery, None);
-                        let mut rows = Rows::new();
-                        for entry in report.rows {
-                            let row = Row {
-                                stream: entry.stream,
-                                index: entry.index,
-                                time: entry.time,
-                                typed: entry.typed,
-                                other: entry.other,
-                                intended: entry.intended,
-                                shown: entry.shown,
-                                owner_labelled: entry.owner_labelled,
-                                version: entry.version,
-                                waits: entry.waits,
-                            };
-                            if rows.insert((row.stream, row.index), row).is_some() {
-                                fail(format!("{name}.json holds one word twice"));
-                            }
-                        }
-                        results_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.clone(), rows);
-                    }
-                    worker.clean();
-                });
-            }
+        let (released_rows, reports) = std::thread::scope(|scope| {
+            // The released reports are read while the workers replay.
+            let reader = scope.spawn(|| batteries.iter().map(|(name, _)| (name.clone(), read_rows(&released_folder.join(format!("{name}.json"))))).collect());
+            let reports = ks_replay::runner::replay_batteries(&shared, &batteries, jobs);
+            (reader.join().expect("reading the released reports does not panic"), reports)
         });
         shared.clean();
-        released = released_map.into_inner().unwrap_or_default();
-        candidate = results.into_inner().unwrap_or_default();
+        released = released_rows;
+        for (name, report) in reports {
+            let (mut rows, file) = (Rows::new(), format!("{name}.json"));
+            for row in report.rows {
+                insert_row(&mut rows, row, &file);
+            }
+            candidate.insert(name, rows);
+        }
     }
     let verdicts = read_verdicts(&root.join(manifest["verdicts"].as_str().unwrap_or_default()));
     let result = compare(&released, &candidate, &verdicts);
