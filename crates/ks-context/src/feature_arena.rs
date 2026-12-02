@@ -66,7 +66,9 @@ fn fxhash_bytes(bytes: &[u8]) -> usize {
     for &byte in rem {
         hash = (hash.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517C_C1B7_2722_0A95);
     }
-    (hash ^ (hash >> 32)).to::<usize>()
+    // The low 32 bits, the same on every target: `to` saturates, and on a 32-bit one every hash would become usize::MAX and
+    // put every name in one chain of slots.
+    (hash ^ (hash >> 32)).low::<u32>().to::<usize>()
 }
 
 #[inline]
@@ -376,5 +378,17 @@ mod tests {
             fresh.add_capped_parts("p:", &format!("k{idx}"), 1.0, 4.0);
         }
         assert_eq!(fresh.len(), 300);
+    }
+
+    #[test]
+    fn a_name_lands_in_the_same_slot_on_a_32_and_a_64_bit_target() {
+        // A hash wider than 32 bits saturates to usize::MAX on a 32-bit target, and every name lands in one chain.
+        let names: Vec<String> = (0..300).map(|index| format!("w:слово{index}")).collect();
+        for name in &names {
+            assert!(fxhash_bytes(name.as_bytes()) <= u32::MAX.to::<usize>(), "{name}");
+        }
+        let mask = INITIAL_SLOTS - 1;
+        let slots: std::collections::HashSet<usize> = names.iter().map(|name| fxhash_bytes(name.as_bytes()) & mask).collect();
+        assert!(slots.len() > names.len() / 2, "{} slots for {} names", slots.len(), names.len());
     }
 }
