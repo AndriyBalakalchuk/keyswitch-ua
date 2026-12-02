@@ -2,6 +2,7 @@
 #![expect(clippy::disallowed_types, clippy::disallowed_macros, clippy::disallowed_methods, reason = "temporary: these tests still build and read their JSON as untyped trees; step 7 of the strict-json plan types them and removes this")]
 mod support;
 
+use ks_cast::To as _;
 use ks_context::context_model::ContextAction;
 use ks_lang::Resources;
 use ks_train::corpus::{CorpusRow, load_rows};
@@ -9,7 +10,7 @@ use ks_train::curricula::{self as c};
 use ks_train::heads::{HEAD_PREFIXES, OWN_EPOCH_HEADS, own_curriculum};
 use ks_train::lookahead;
 use ks_train::rows::{ActionRow, public_field};
-use ks_train::tools::{Lexicons, Tools, reference_models};
+use ks_train::tools::{Lexicons, Options as _, Tools, reference_models};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock};
@@ -210,6 +211,27 @@ fn a_lone_word_is_labelled_by_its_counts_or_by_what_was_asked() {
     assert!(reported(&c::lone_word_curriculum(&refusing, "train", &evidence, None)) < plain.0.len());
     assert!(c::curated("z", "я"));
     assert!(!c::curated("ghbdtn", "привет"));
+}
+
+#[test]
+fn a_refused_term_is_no_technical_term_for_the_letter_curriculum() {
+    let (tools, rows) = (&*TOOLS, &*ROWS);
+    let letter = options("letter_curriculum");
+    let minimum = letter.int("minimum_term_count").to::<u64>();
+    let mut counted: Vec<String> = Vec::new();
+    tools.tables.term("latin").for_each(|term, count| {
+        if count >= minimum {
+            counted.push(term.to_owned());
+        }
+    });
+    assert!(!counted.is_empty());
+    assert!(reported(&c::letter_curriculum(tools, rows, &letter)) > 0);
+    // With every counted term refused no term is left to stand before the letter, and the curriculum is not used.
+    let refused: BTreeSet<String> = counted.iter().flat_map(|term| ks_train::physical::expanded_aliases(term)).collect();
+    let refusing = Tools::new(&tree(), tools.resources.clone(), tools.portable.clone(), refused).expect("the tools");
+    let (frames, report) = c::letter_curriculum(&refusing, rows, &letter);
+    assert!(frames.is_empty(), "{report}");
+    assert_eq!(report.to_string(), r#"{"frames":0,"scope":"not used"}"#);
 }
 
 #[test]

@@ -168,8 +168,10 @@ impl EngineCore {
     }
 
     /// A plain space pressed while an automatic correction made at a sign, not at a space, waits for its keys to
-    /// come up. A correction at a space may wait for the next word (`start_context_wait`), and one of another kind
-    /// (Pause, the early switch, a mention) reaches text of its own: those still give way to the second boundary.
+    /// come up: a layout switch, a typo correction or a fix of two capitals, which is made once they are up, with the sign
+    /// and the space where they were typed. A correction at a space may wait for the next word (`start_context_wait`),
+    /// and one of another kind (Pause, the early switch, a mention) reaches text of its own: those still give way to the
+    /// second boundary.
     pub fn space_follows_pending_sign(&self, event: &KeyEvent) -> bool {
         let Some(plan) = &self.pending else {
             return false;

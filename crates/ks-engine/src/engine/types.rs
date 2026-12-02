@@ -261,8 +261,9 @@ pub struct LanguageContext {
     pub updated_at: f64,
 }
 
-/// The field an early switch read at a letter of the word being typed that found the word there, with the word's first
-/// key, how many letters the word had then, and whether the text before the caret filled what a read keeps of it.
+/// The field an early switch read at a letter of the word being typed, with the word's first key, how many letters the
+/// word had then, and whether the text before the caret filled what a read keeps of it. A read that found the word there
+/// is kept as read; one that showed only an input buffer keeps the field of the keys the engine saw.
 #[derive(Clone, Debug)]
 pub struct EarlyField {
     pub first: Stroke,

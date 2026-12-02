@@ -1168,6 +1168,16 @@ mod words {
         assert!(output.join("seal.json").exists(), "{}", String::from_utf8_lossy(&answer.stderr));
         let relative_seal: Relative = read(&output.join("seal.json"));
         assert!(relative_seal.calibration_read && relative_seal.calibration_false_words_allowed == [0, 0]);
+        // A recipe may name the index its frames and its artifact use: the artifact then records it, and a name that is
+        // no lexicon is refused. A schema two fit without the declaration records none.
+        assert!(!std::fs::read_to_string(first.join("prefix-candidate.json")).expect("an artifact").contains("prefix_lexicon"));
+        let declared = key_recipe(&small, "words-key", &[("prefix_lexicon", "\"held\"")]);
+        let output = scratch("words-key-held").join("out");
+        let answer = trainer().arg("prefix").arg("--tree").arg(&small).arg("--recipe").arg(&declared).arg("--output").arg(&output).args(["--jobs", "2"]).output().expect("the trainer starts");
+        assert!(output.join("prefix-candidate.json").exists(), "{}{}", String::from_utf8_lossy(&answer.stdout), String::from_utf8_lossy(&answer.stderr));
+        assert!(std::fs::read_to_string(output.join("prefix-candidate.json")).expect("an artifact").contains(r#""prefix_lexicon":"held""#));
+        let unknown = key_recipe(&small, "words-key", &[("prefix_lexicon", "\"nowhere\"")]);
+        refused(&trainer().arg("prefix").arg("--tree").arg(&small).arg("--recipe").arg(&unknown).arg("--output").arg(scratch("words-key-unknown").join("out")).args(["--jobs", "2"]).output().expect("the trainer starts"), "unknown prefix_lexicon: nowhere");
     }
 
     #[test]

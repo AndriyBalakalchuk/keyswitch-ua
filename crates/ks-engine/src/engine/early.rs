@@ -144,9 +144,10 @@ impl EngineCore {
         if !self.flag("detection.context_aware", true) {
             field = FieldContext::new(application, self.focus_or_zero().to_string());
         }
-        // The field read at an earlier letter of this word that found the word there stands for this letter too: a read
-        // is a dozen calls into the program that owns the field, half the reads were these, and the text around a word
-        // does not change while it is typed. A word begun anew has another first key, and its field is read again.
+        // The field read at an earlier letter of this word stands for this letter too, whether that read found the word
+        // there or showed only an input buffer, where the keys the engine saw stood instead: a read is a dozen calls into
+        // the program that owns the field, half the reads were these, and the text around a word does not change while it
+        // is typed. A word begun anew has another first key, and its field is read again.
         let kept = match (&self.early_field, self.strokes.first()) {
             (Some(kept), Some(start)) if Arc::ptr_eq(&kept.first, start) => kept.at(pystr::len(original)),
             _ => None,
@@ -174,9 +175,9 @@ impl EngineCore {
             }
             let around = Self::typed_in_field(&snapshot, original, &self.typed_ahead(&self.strokes));
             if around.is_none() && snapshot.input_buffer_only(original) && !snapshot.selection && snapshot.application == application {
-                // Not the text the prefix went into (FieldContext.input_buffer_only): the observed keys stand.
-                // Cache the observed field for the rest of this word so editors whose accessibility tree exposes
-                // only an input buffer do not pay repeated IPC reads on every subsequent letter.
+                // Not the text the prefix went into (FieldContext.input_buffer_only): the observed keys stand, and for
+                // the rest of this word too. An editor that shows a reader only its input buffer (VS Code without its
+                // screen reader mode, a browser field read before it caught up) shows nothing more at the next letter.
                 self.early_field = self.strokes.first().map(|first| EarlyField {
                     first: first.clone(),
                     field: field.clone(),
