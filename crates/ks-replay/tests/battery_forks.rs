@@ -70,11 +70,12 @@ fn a_rule_one_battery_teaches_does_not_reach_the_next() {
     let _ = replay_with_bundle(&mut one, &files.teacher.1, None);
     assert_eq!(shown(&replay_with_bundle(&mut one, &files.victim.1, None)), ["руддщ"], "the rule kept the word");
     one.clean();
+    // A report of each battery and no other, each as the battery replayed alone gave it.
+    let wanted = vec![("teacher".to_owned(), rows(&teacher)), ("victim".to_owned(), rows(&victim))];
     for jobs in [1, 2] {
         for order in [[files.teacher.clone(), files.victim.clone()], [files.victim.clone(), files.teacher.clone()]] {
-            let together = replay_batteries(&shared, &order, jobs);
-            assert_eq!(rows(&together["teacher"]), rows(&teacher), "jobs {jobs}");
-            assert_eq!(rows(&together["victim"]), rows(&victim), "jobs {jobs}");
+            let together: Vec<(String, String)> = replay_batteries(&shared, &order, jobs).iter().map(|(name, report)| (name.clone(), rows(report))).collect();
+            assert_eq!(together, wanted, "jobs {jobs}");
         }
     }
     assert!(replay_batteries(&shared, &[], 4).is_empty(), "no battery, no report");
