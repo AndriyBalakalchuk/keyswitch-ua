@@ -28,12 +28,11 @@
 
 use ks_cast::To as _;
 use crate::constants::{ORTHO_FEATURE_ARTIFACT_SCHEMA_VERSION, ORTHO_EXTRA_KEY_ARTIFACT_SCHEMA_VERSION, ORTHO_STRETCH_ARTIFACT_SCHEMA_VERSION, ORTHO_REPLACEMENT_ARTIFACT_SCHEMA_VERSION, ORTHO_PLAUSIBILITY_ARTIFACT_SCHEMA_VERSION, CONTEXT_TYPO_MIN_CHARACTERS, ACRONYM_MIN_LETTERS, ORTHO_CHANNEL_MAX_GRAMS, ORTHO_ARTIFACT_MAX_BYTES, ORTHO_MIN_ORDER, ORTHO_MAX_ORDER, ORTHO_MAX_SCALE, ORTHO_MAX_MINIMUM_LENGTH_CHARACTERS, ORTHO_MIN_COLLAPSED_RUN, ORTHO_MIN_STRETCH_RUN};
-use crate::load_error::{json_text, read_limited, LoadError};
+use crate::load_error::{json_text, LoadError};
 use crate::packed_grams::{GramTable, RawInts};
 use crate::pysum::py_sum;
 use crate::resources::Resources;
 use crate::tables::WordList;
-use indexmap::IndexMap;
 use ks_text::layouts::LayoutPair;
 use ks_text::{min_by_key_first, normalize, pystr, ucd};
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -713,29 +712,20 @@ impl OrthoModel {
     /// it first needs them, as the Python loads the packaged list and the engine's dictionaries; without `resources`
     /// too nothing is known.
     pub fn load(path: &Path, identifier: Option<Identifier>, known: Option<KnownWord>, resources: Option<Arc<Resources>>) -> Result<OrthoModel, LoadError> {
-        use std::io::{BufRead as _, BufReader};
+        use std::io::Read as _;
         let file = std::fs::File::open(path).map_err(|error| LoadError::os(&error, path))?;
         let length = file.metadata().map_err(|error| LoadError::os(&error, path))?.len();
         if length > ORTHO_ARTIFACT_MAX_BYTES.to::<u64>() {
             return value_error("oversized orthotactic artifact");
         }
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
-        if reader.fill_buf().map_err(|error| LoadError::os(&error, path))?.starts_with(b"\xef\xbb\xbf") {
-            reader.consume(3);
-        }
-        let mut deserializer = serde_json::Deserializer::from_reader(&mut reader);
-        let parsed: Result<Payload, _> = de::Deserialize::deserialize(&mut deserializer).and_then(|payload| deserializer.end().map(|()| payload));
-        let payload = match parsed {
-            Ok(payload) => payload,
-            Err(error) => {
-                // On error, validate UTF-8 on the full bytes so malformed encoding still reports UnicodeDecodeError.
-                drop(reader);
-                let raw = read_limited(path, ORTHO_ARTIFACT_MAX_BYTES)?;
-                let _ = json_text(&raw)?;
-                return Err(LoadError::json(&error));
-            }
-        };
-        drop(reader);
+        // Parsed from memory, as `json.loads` reads the whole text: through a buffered reader the 15 MB of the shipped
+        // model took 150 ms more of the processor at every start (02.12.2026). The file is held while it is read.
+        let mut content = Vec::with_capacity(length.to::<usize>());
+        file.take(ORTHO_ARTIFACT_MAX_BYTES.to::<u64>()).read_to_end(&mut content).map_err(|error| LoadError::os(&error, path))?;
+        let mut deserializer = serde_json::Deserializer::from_slice(json_text(&content)?);
+        let payload: Result<Payload, _> = de::Deserialize::deserialize(&mut deserializer).and_then(|payload| deserializer.end().map(|()| payload));
+        let payload = payload.map_err(|error| LoadError::json(&error))?;
+        drop(content);
         let mut model = Self::from_payload(payload)?;
         if let Some(identifier) = identifier {
             let _ = model.identifier.set(identifier);
@@ -987,17 +977,6 @@ impl OrthoModel {
         })
     }
 
-    /// The token features, from the packaged identifier list and the dictionaries passed in. Without `known` the model
-    /// uses the dictionaries it was loaded with, or loads the engine's.
-    pub fn feature_values(&self, keys: &str, source_script: &str, known: Option<KnownRef<'_>>, shape: &str) -> IndexMap<&'static str, f64> {
-        let identifier = self.identifier();
-        let features = match known {
-            Some(known) => token_features(keys, source_script, &**identifier, known, shape, self.hyphens, &self.compound_min_letters),
-            None => token_features(keys, source_script, &**identifier, &**self.known(), shape, self.hyphens, &self.compound_min_letters),
-        };
-        features.as_pairs().into_iter().map(|(name, value)| (name, value.to::<f64>())).collect()
-    }
-
     /// Evidence, in nats, that the keys were meant for the other layout.
     ///
     /// `known` answers the dictionary questions of the features (the context policy passes the detector's models); a
@@ -1144,6 +1123,48 @@ mod tests {
     fn readings_translate_the_keys() {
         assert_eq!(readings("ghbdtn", "en"), ("ghbdtn".to_string(), "привет".to_string()));
         assert_eq!(readings("ghbdtn", "ru"), ("привет".to_string(), "ghbdtn".to_string()));
+    }
+
+    /// A small trigram channel over the keys `a` and `b`, with some grams missing so the backoff walk is used.
+    fn small_channel() -> Channel {
+        let mut logprob = GramTable::from_raw(["a", "b", "\x03", "aba", "bab", "ab\x03", "\x02ab"].into_iter(), &[-11, -23, -35, -4, -5, -6, -7]);
+        let mut backoff = GramTable::from_raw(["ab", "ba", "a"].into_iter(), &[-1, -2, -3]);
+        logprob.set_scale(10.0);
+        backoff.set_scale(10.0);
+        Channel { order: 3, logprob, backoff, uniform: -9.5 }
+    }
+
+    /// The score as the padded list of keys read window by window, with every lookup by string.
+    fn reference_score(channel: &Channel, keys: &str) -> f64 {
+        let mut padded: Vec<char> = vec![BOS; channel.order - 1];
+        padded.extend(keys.chars());
+        padded.push(EOS);
+        py_sum(padded.windows(channel.order).map(|window| {
+            let mut gram: String = window.iter().collect();
+            let mut accumulated = 0.0;
+            loop {
+                if let Some(found) = channel.logprob.get(&gram) {
+                    return accumulated + found;
+                }
+                if gram.chars().count() == 1 {
+                    return accumulated + channel.uniform;
+                }
+                let head: String = gram.chars().take(gram.chars().count() - 1).collect();
+                accumulated += channel.backoff.get(&head).unwrap_or(0.0);
+                gram = gram.chars().skip(1).collect();
+            }
+        }))
+    }
+
+    #[test]
+    fn a_long_key_scores_as_the_short_path_would() {
+        let channel = small_channel();
+        // The stack holds 64 characters in all: with order 3 the longest key on it is 61 bytes, so 62 is the first
+        // key to take the allocated path.
+        for length in [0, 1, 2, 40, 61, 62, 63, 100, 400] {
+            let keys: String = "ab".chars().cycle().take(length).collect();
+            assert_eq!(channel.score(&keys).to_bits(), reference_score(&channel, &keys).to_bits(), "{length}");
+        }
     }
 
     #[test]
