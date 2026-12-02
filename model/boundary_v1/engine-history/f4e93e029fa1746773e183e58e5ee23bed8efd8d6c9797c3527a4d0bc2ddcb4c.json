@@ -1,0 +1,551 @@
+{
+  "provenance": {
+    "Cargo.lock without the workspace's versions": "cdd25df7da011073129c072fb70209f639138f8b5dc4df673dbd8dbb09ea1acf",
+    "crates/ks-backend/src/backend.rs": "ec1ee67eecdec90b21b8d9a94500cf3cec474286b6b0166ffab9449d69f48cd2",
+    "crates/ks-backend/src/constants.rs": "ddd9e81ccbcfeaaafbe725d343734029b5f605891993bd802028e7e21f63f3c8",
+    "crates/ks-backend/src/field_context.rs": "c9f4e615e36cd56eded371517cea47d85da2f1a62fd56b26fd494c9f379af6d5",
+    "crates/ks-backend/src/input_delay.rs": "a98f1b35b89ce1869e5bd8714a98e095dfeb6f2f49ac5c0325c1b540c75a02db",
+    "crates/ks-backend/src/lib.rs": "9c41422073576daf6288b04c544c9b14bedc69ac8ae57acfec5356e62db8a2ab",
+    "crates/ks-backend/src/selected_text.rs": "1359ff9042a398a601325fc44da3b84eeabb900706c58b20f1c5076eea1e0a1e",
+    "crates/ks-backend/src/system_model.rs": "4fe1ac7dbf6d0a465824740bb5e1483d89550c30a8b4f4ff34310bd2e0f1ae2f",
+    "crates/ks-config/src/app_quirks.rs": "46d8b8b43e7cbf043acaff558cdfe7ee7d43a4163794a3623de71f70f143f605",
+    "crates/ks-config/src/config.rs": "70349abe49bbefb50a5fb11f9400bb96d7eb7eb7fe6531780d16a8ccfa4ce1db",
+    "crates/ks-config/src/constants.rs": "5e236c6845cd853a851ba0d0241bb2049d475c1f0ef1595655cae18244cd74a3",
+    "crates/ks-config/src/history.rs": "dbfa4db6c90bee6a15869fa6976eb10a943ad8b12919de94548be1a8e6877aff",
+    "crates/ks-config/src/indicator.rs": "e23bce05e4d1d184f8b8fe5266b37499142417de4730578b97e507da74383a1c",
+    "crates/ks-config/src/installation.rs": "e020379b678c8c0138a8f78d271b7be8bc7ba8f60aa212fdf3401bce9c63005b",
+    "crates/ks-config/src/learning.rs": "63a267191d69d8c117a5608b88c3e10c50e01dc5f821041ea9dbea1f6f25566d",
+    "crates/ks-config/src/lib.rs": "617d79e09dd586cb0bad06a5ab84ffbd18c6bd338e0cff08906e32e4f01172c4",
+    "crates/ks-config/src/log_privacy.rs": "f1ed88757c7607e98a0122899da2313401ff4ea4675c310c6fd226a6c6998276",
+    "crates/ks-config/src/logsetup.rs": "dfa56182a5627e5a81fb5a9a6915c21266df093c890753068902894404fa8fa6",
+    "crates/ks-config/src/memory_release.rs": "662760cd1e86d0bdbb429852b820378b927e8224c4f3250cc00096b9c98dec2f",
+    "crates/ks-config/src/personal_words.rs": "cdef3ad6c61c6d137b88f6cba9e8db05dd9681bd4195e7f51ef583783c0bd5c5",
+    "crates/ks-config/src/pycompat.rs": "a4d985679d0f10f19b1a4c45c22d875210eb7a3b905b3b5a9e49f91f5c5927b4",
+    "crates/ks-config/src/selection_commands.rs": "e94dcc834e86425b9f5828fd0c1aa3110fbd909382b4453e3bb3f66b39f2b0b8",
+    "crates/ks-config/src/selection_text.rs": "cc335d983d722b388bdf8b35182e7b089354ab62fc40fa3164644a05f827bf87",
+    "crates/ks-config/src/settings_diagnostics.rs": "de1dc38c796ce7ee66694145b646709aa6b3a9097d91721e53686952d3e36199",
+    "crates/ks-config/src/settings_file.rs": "18393960552f35fbea9ea500e1a96d6e5571d547a34160a0e393b254943202dd",
+    "crates/ks-context/src/constants.rs": "6a9ea5845521020794b43c6405d6205986a5d63cb9c8b66257292833a4b9cff4",
+    "crates/ks-context/src/context_action_features.rs": "12f770d9b4812dc796b6e224af972de75a1eaf412539f29e651032b5c82f7127",
+    "crates/ks-context/src/context_model.rs": "7593025a95071511389421ad27ea69126db4074c69cc4f65467a0ce72f4f57f7",
+    "crates/ks-context/src/context_policy.rs": "6c1f70d66f13bc7d3c4f4448575d40102f79cfcb29a7bde2cf852399a8b5da4f",
+    "crates/ks-context/src/feature_arena.rs": "3f746a78c7a807394df8b112a0206350da0ea255afe5692247d7bec21140fcc8",
+    "crates/ks-context/src/flat_table.rs": "5fe8a40f83f2d7dced9368ed834a3cff92be48b143deecfa063547018df85c2f",
+    "crates/ks-context/src/input_context.rs": "76f4bed00e6676829a1814a434786d686bc19d99fff28475dd4023972ebc9177",
+    "crates/ks-context/src/lib.rs": "af9a9663429d72e7c7da5ae18cb7bd965093e9edc836c7f6f5f16396cfb16b6f",
+    "crates/ks-context/src/prefix_model.rs": "05a8d367bbcce5634825a894e0029e61e357d9de8c546aa4db2eb4a5520a65f6",
+    "crates/ks-context/src/prefix_schema.rs": "a5ef014e0de07d843f6d7a3e6f740a0b7bcdf6408a53a80c601483cff0dcfdbb",
+    "crates/ks-context/src/prefix_terms.rs": "83a9458c6106309996af39c85285ec85b88f825808ab3981a06d3aedba50c667",
+    "crates/ks-context/src/typo_correction.rs": "4064884d7fc7203d719a90bd61f2327439caccaefd573c9bcbbf7c2787f517ed",
+    "crates/ks-engine/src/constants.rs": "da0a4ad5b46e8bb5b89e1fe7ed12ecc57e811e041c23f9f6177f6a05c92e62ba",
+    "crates/ks-engine/src/context_access.rs": "31fbc5a2a614e4b6ca98dc5449a81fc5412c8e0152e978a41cf7546efd3426a6",
+    "crates/ks-engine/src/engine/commit.rs": "9d88a468bed80e66b2671cd66e9569927f22cb489208e99103e1d5797648149c",
+    "crates/ks-engine/src/engine/decide.rs": "88cce2cb4dcd2c52a6d61aa7acfcf7bb9e1701beef103fbfbbe9ed9a8c11e066",
+    "crates/ks-engine/src/engine/early.rs": "3855be805672452f3ede9b75ea16b99e8bf72d0e26498f0ceaf02ac65043b414",
+    "crates/ks-engine/src/engine/execute.rs": "d894ffdb4a127827be2e17657cc6f49f27d5989e8da4a1ff351cfa04a6bb90c7",
+    "crates/ks-engine/src/engine/handle.rs": "ec703effbed1719fe2ad3690ae0ae3e9c4e68d5a299e9806166e45ea5c06ef63",
+    "crates/ks-engine/src/engine/input.rs": "bc2ca34cb0d8b094a92d0763fb363909228cfea57fb6bd433415ddb6144e93ff",
+    "crates/ks-engine/src/engine/layout_tap.rs": "b18350f56efa954fdc24e6505ff0c971a2c55133ce3bc145fcd1b476fa01d24b",
+    "crates/ks-engine/src/engine/logging.rs": "d576bb01611023f285a695e6804871b45737e8dc948f5664d112ec76fa781c45",
+    "crates/ks-engine/src/engine/manual.rs": "b7c3a23b4e8096b33333057cc8a707666081afb08b24e39ddb891e4d380f0d96",
+    "crates/ks-engine/src/engine/mention.rs": "6a8a0c9ea6982f00a1c69a72321391eaf5597155c82e70fcdc465d7b903f4c8c",
+    "crates/ks-engine/src/engine/mod.rs": "6102134fb5f47bee04e93a5e6d4b81b84466326a18da1b2d7c4e8175ccf4d3d4",
+    "crates/ks-engine/src/engine/neighbours.rs": "924de8bab53a98a58b6f915a3a9b064736475e59945982a7f6bc748aa98fcdd4",
+    "crates/ks-engine/src/engine/pause.rs": "976b23e217ef61704cc68cb0348a1334f41b925d73e91e39973d38b5b9c55a5d",
+    "crates/ks-engine/src/engine/retyped.rs": "40e9958c4124e9beeddde23fecd229e660e2c690f3d682bd834fd5cb55253bd2",
+    "crates/ks-engine/src/engine/selection.rs": "7145a8fd3cf50b538a0ab30f4b31d4653c2fd6ac804a0f84107e6e1a8f1f4d58",
+    "crates/ks-engine/src/engine/shared.rs": "3cd3f89544f2d94bbf8a3d407806d21f8e230b38f1d8dd82fd37535cabe246dc",
+    "crates/ks-engine/src/engine/state.rs": "75a566e96feda1d3ce3363837c3a92d4fe89be6206da911197d9c8474f04774e",
+    "crates/ks-engine/src/engine/types.rs": "b6f872eb63556245cfc89373c74ce0aace03e8d0a9ef1f0102c2095ea13ca153",
+    "crates/ks-engine/src/engine/word_parts.rs": "a603e30665f70b2aad7ea1ea0a8fe03e80c9826f51e35f8bafe4c638f416fcf0",
+    "crates/ks-engine/src/engine_loader.rs": "ebdec49bdaacec9a8de5083875fd73d4f3185cfd661665464575385a03c74762",
+    "crates/ks-engine/src/lib.rs": "a599b20387f65239b2d2fd0597b8b32ebdb9841bdc7baf2ae0607cd0f5d79949",
+    "crates/ks-engine/src/rule_editor.rs": "a32638b546c156e439278ebccbee29e473cd021168627ce23f1b5becda501771",
+    "crates/ks-engine/src/unicode_category.rs": "6df278fc24f0f3b5771a9b37a5873c26b6a5525be533c17a793e340e3270168d",
+    "crates/ks-hunspell/src/lib.rs": "0cecc78d0bf182c3fe2312be3a3ffff675ca2cf6b9f8614ba70b37e7ecb4387a",
+    "crates/ks-lang/src/boundary_model.rs": "e02c758166f1becddedf2623033cc732f7aa524022c51e1dab0ea31dd4214a04",
+    "crates/ks-lang/src/boundary_policy.rs": "a39dbe992b6017bf926752cdce9c68e970b15ef20dcdb81a5f16c5d62ed21303",
+    "crates/ks-lang/src/constants.rs": "915d10e037eb76e30e2e86185c5cc15615d81a918ec35f12aa547722b53d36cd",
+    "crates/ks-lang/src/detector.rs": "3ea71ad04b96a013eb80627d648d6d3d150e3edb1da938e13c3f47b100693458",
+    "crates/ks-lang/src/early_switch.rs": "84ac2bbd4fa12c0216936aca92ccefad4148319b0bf6f381f2e3360cc8ba1a6a",
+    "crates/ks-lang/src/identifier_lexicon.rs": "0213ae13aa4600fb1f0063b6af2d1071469f0eaaf84c848282efe6f0e9257d36",
+    "crates/ks-lang/src/intent_model.rs": "2ca9705fb258e3567eb0ef916edb1b57789c225686bff64fc8120f0d538f5411",
+    "crates/ks-lang/src/language_model.rs": "5cb4c7ae1955141f6a5518a29855cc04e0ec1a1c2856d55e1df606e89ad20212",
+    "crates/ks-lang/src/lexicon_supplement.rs": "3d68383b0c229b01f07bdbe9b9a3d68729f29b9953da80604c959cae0a057224",
+    "crates/ks-lang/src/lib.rs": "5cdd3ee4e1df799cc4bd351d0a72fc18a726493e2bc120953c986f43c8e4d82c",
+    "crates/ks-lang/src/load_error.rs": "95ba26a746ceccf3dfec7a451ec2782cf659c0f3e7679af0e93e81c06b6de1fb",
+    "crates/ks-lang/src/ortho_model.rs": "529c84ffddc1d6c56c0333201d0056a8aa97158983bb6b4528f6a602edfb4b08",
+    "crates/ks-lang/src/packed_grams.rs": "6e624f56a09268d89736f6878bdfc40ace266f7097537686e28aaeec104ca165",
+    "crates/ks-lang/src/pysum.rs": "dc9623c1095964d0aeaa02f8f77caa533eb36bc0b449119c86260145cef474b9",
+    "crates/ks-lang/src/resources.rs": "14aa9b52b1eb8a18d6e03c9a2b6083719dd2219db5a03deab83bb890568602aa",
+    "crates/ks-lang/src/script_names.rs": "37969af6212ad956efc2fab4df5becec07fd57f625be624c46c2e3e5bec44f05",
+    "crates/ks-lang/src/short_words.rs": "0c614fe24d052ba43f5aa1df8d10791aad76aedba43f6f70964e8653e2b73feb",
+    "crates/ks-lang/src/spellcheck.rs": "947b59f3f74be2b879f3ea7c1a4bb472e277e8adafc6ce59725e6606a19845df",
+    "crates/ks-lang/src/tables.rs": "3fbc9bfb9363a800dd75168bc7104ad3bfeffee9b00165df0c061293d8cfa5b8",
+    "crates/ks-lang/src/word_decision.rs": "f97f7d09471e4732027bb9ed8eac152ea7fc1f48c615a8167fe69a46d185b8c5",
+    "crates/ks-replay/src/bin/field-gate.rs": "2c5bf6bd00224311c14ddf4c23ed1931580d3173e320ca624f3fb3e38d3b282a",
+    "crates/ks-replay/src/bin/ks-trace.rs": "2ed8f93cf146a48dd6f39c2210750c204813c8362d85d383d286766a986adc85",
+    "crates/ks-replay/src/bin/trace/backend.rs": "a32c81beeaf280a83863eb366527f96e76a097d0bceefb40cd8dd89b84db8aae",
+    "crates/ks-replay/src/bin/trace/compare.rs": "4c246d433b45c9ff3f39233d6bb852b3a5c7636a50da4063180c0abbf817034f",
+    "crates/ks-replay/src/bin/trace/entries.rs": "2d22e248e763325a846e061390cd73dbffff748d978ae26ca35a49bf560fee3a",
+    "crates/ks-replay/src/bin/trace/run.rs": "96f7bcbf7397111f4548c7b6bb0b1f27965b5f05771f5dbc3dd397a1732ff6ca",
+    "crates/ks-replay/src/harness.rs": "002fd87bf1c8f67a592c29764cc0d3ebd9a5739ea974466efbb3a4d68242e14b",
+    "crates/ks-replay/src/lib.rs": "189642ced2c63d7c2b213d61244560e29ecd5eb46526744cc3c29859d8c24835",
+    "crates/ks-replay/src/main.rs": "3b0870c8e3f8c3cc8fd2a61a922a9072e16283942b81cd5835cd1c409271f1e0",
+    "crates/ks-replay/src/runner.rs": "f8355ea16521ad699599613d2996c65331195ebdad49ae9500dd2ee1369119fa",
+    "crates/ks-text/src/bigint.rs": "eed1060c4b45421afaefb58eb7b1b7e21b4cfdbb704ea004c00bdc1d6922f0a1",
+    "crates/ks-text/src/constants/mod.rs": "a066da9ed9ef1792311d0b8fe026f92ef65357b72e263edc2b7016ccf340f122",
+    "crates/ks-text/src/constants/russian_text.rs": "f2c05829587ed64a341f30ef93ca07317bb67b1701b9e4df6de03395a78d2b6d",
+    "crates/ks-text/src/json.rs": "e9bb252d6471e376aca1a376d8bd35326cba58810be6b6ece30f9ba42cff6e5d",
+    "crates/ks-text/src/layouts.rs": "2cec831fcab88fa98d68c615fde7652d433508fcd5668805d5092fa869518b6c",
+    "crates/ks-text/src/lib.rs": "76a0eed06b2148dfbe8537a67d60a5beba79531a9906beb80ba4eb9fc39f6a23",
+    "crates/ks-text/src/normalize.rs": "74f67115f055c4f8a147ee33426e54fc40b54e150fc6ac02af480cf6120b2487",
+    "crates/ks-text/src/pyjson.rs": "27e9b1abd8d5f1f72927736404fbe3cfaab44410ccf3caa959c49270c76a4599",
+    "crates/ks-text/src/pynum.rs": "406e36ca3ffdd1277dc4aa9fb5289f071be74aebc7e31fd80d8f5794b1c67857",
+    "crates/ks-text/src/pystr.rs": "1856ba95bd52e1e4f9275720590780f1dcbbc985865f468bb897a945fe881f1b",
+    "crates/ks-text/src/russian_text.rs": "6cf5cad545c47df0eefd004e1339317a6c681c4d3ea830ac89ec5f18411ddc7f",
+    "crates/ks-text/src/ucd.rs": "de7c2fa3f763310ac771d393a2a91eab874a2721d9a41235629c676e020390c9",
+    "crates/ks-text/src/unicode_tables.rs": "04a9ed822c47fe98d2fd95804fae0a186509caf716492a3a8ce9b278555aee30",
+    "crates/ks-train/src/artifact.rs": "c0a61ac15c8fdc6d90af94745309d6abc9a9da7ffcdd6e8f3067249da6b9611c",
+    "crates/ks-train/src/base_corpus.rs": "b9e2d040baf56ccdedd1fb356a00a9ab6110cf41f5710356b942c4a962dc3f37",
+    "crates/ks-train/src/bin/ks-release.rs": "1440566bd9af1479c194aa88ecfc36f3aa8f7360ca959401192d80bc734a6983",
+    "crates/ks-train/src/boundary.rs": "745d96251a7970c3ea685f0023e8b31dff07986bbc10943613cb2b6ee60de705",
+    "crates/ks-train/src/captured.rs": "20db6cc3ca27de95ce75c7030a4079686cb6b7c2240df800ad16a99a9351ba3a",
+    "crates/ks-train/src/compare.rs": "d3b552d872411151a29f6ec60231aaf740ddaaf8d4be238857f90b3d33681ec0",
+    "crates/ks-train/src/corpus.rs": "d04b82502c9ec80fc1a81bddbced3199dd7cf6ea6f677da2e65768ec3219b270",
+    "crates/ks-train/src/coverage_gate.rs": "af5cc5716638a556dd41c07c3f466b6a0ecbfdafff7e94da21d3ba2daee1ae6d",
+    "crates/ks-train/src/curricula.rs": "63a2375d6bd4162f2b8b02cf53c99c19385044aae7f69854161937183f05d679",
+    "crates/ks-train/src/deb_check.rs": "4379174cc8f894812456bd79b538f49a213178e559594599a7c4437848501295",
+    "crates/ks-train/src/detector.rs": "038a7e0b5a71c64b03afc9c5daf332d31c5eeefefce8f01cffb4e44e2de667bf",
+    "crates/ks-train/src/engine_reports.rs": "14fbf87a7156ae6f0fa70c7655d83c2bfd4515afa3d48e3a36c95e019a87776b",
+    "crates/ks-train/src/evaluate.rs": "a00a3bd05f28d0b9bcaf3ba53e04a943b48bddfed527d42a334f708b3930be0c",
+    "crates/ks-train/src/evidence.rs": "0d6645d6cd174e43a1a27c3b03a402054cc344b2914555f754074c446cbd8e69",
+    "crates/ks-train/src/fit.rs": "a12106c4ffae682f2dc464bd67c0b6c144cfc94f2a7ac0bf0d8ed8d27a0ab6b6",
+    "crates/ks-train/src/freeze.rs": "d032fb9c6aee05850e5d2ccaf995f1a0bc77eb6514ff57131ee0b169b45678f6",
+    "crates/ks-train/src/gates.rs": "05368624a2a3e57897c0413577f6bec042226223d68714dcc1bf4622c833916a",
+    "crates/ks-train/src/heads.rs": "b2972e190246ae845dff75d61816e5ea0242af44bb5347225d6227f9836da466",
+    "crates/ks-train/src/historical.rs": "6c1a9095ba7a2e1ebfd8adaac4bdd7424eaf2ff85a397f74e54d972e4b5ddbf3",
+    "crates/ks-train/src/intent/dataset.rs": "c739b43b0927e6743cbfce267499e5e511f6d03a6be28d84ee0ae8b5aca2caa9",
+    "crates/ks-train/src/intent/evaluate.rs": "605189ea6367b97c6d52d2d6f4365baaf4008c665af1dd7ccf052a7024d9724c",
+    "crates/ks-train/src/intent/external.rs": "a3435b8188ab34fae25529cdf7c5dbbd87f923d8b2059f1304b5502d902461d4",
+    "crates/ks-train/src/intent/fit.rs": "946730694d4080b4e6940c791f7dc4894b6af8e9365317a7aee16799b096d715",
+    "crates/ks-train/src/intent/mod.rs": "a2d3dd873f920739bb4ea2df11d52d703e91d2ee1e3390bb399edc5ddf5983e9",
+    "crates/ks-train/src/intent/pack.rs": "75630fcfa79138dd77ab0d0512759f10c271f5a28b5fe4ef2cd4606bd5094bc0",
+    "crates/ks-train/src/intent/pipeline.rs": "1ea8bec4afbb545073cfc55fa16429d15c5c46f87458223c3978ccfc4a21bf0c",
+    "crates/ks-train/src/intent/probe.rs": "251e656207577f0851568ea2757f7385c9d09759c3325e5547841da11fe5a839",
+    "crates/ks-train/src/intent/seal.rs": "ac613561215ab79831bed7fe14a706aa5ddba03eae0d2d8aa0b4c3bcb8a576f8",
+    "crates/ks-train/src/intent/train.rs": "97b007dcee169dc2f36b5f6ce3d7e5f4c912e4911278ed59f7f3f7d333ce662a",
+    "crates/ks-train/src/kernel.rs": "99e5da9f80189264bccfaa5ca99e6d25c312a143716f0bd7499a5378dc33ab5b",
+    "crates/ks-train/src/lib.rs": "67fff991fac8f109baf39ab7d78bf313f58389ddc1963046ab18158fde4021c5",
+    "crates/ks-train/src/licenses.rs": "4cbccb5f265f5889bafb0a35299488bda602fa5ffc1d7d5c56e1b03b0ccfe33f",
+    "crates/ks-train/src/lookahead.rs": "8d0da90bca8193eb45e4c62e192fd3f1cccae53114174d3e7b1c250a2a309fbf",
+    "crates/ks-train/src/main.rs": "a2fa7ff53f10ad05bbd6acf415e9fef82f341ff2d2b225a3681a46423d09c3ff",
+    "crates/ks-train/src/messages.rs": "853e0c20fa49749db87e37ce76d5ed5277d9ce22b43422127ca08d4ee2efdf5f",
+    "crates/ks-train/src/mixed.rs": "4beff07efc9f81f7c2743758e309a229dd51b70450de7279bd9547af5d76b922",
+    "crates/ks-train/src/ortho.rs": "7b3ac8550fd5b5292ca885003f705c4b132b3122e9d7522b2baf5c36c2b8bfdf",
+    "crates/ks-train/src/ortho_inputs.rs": "1f2f38c805b8753468083e109e4598965cfd64b472c71eae41f654f00ac8618c",
+    "crates/ks-train/src/physical.rs": "9193b78c9404d28afad31dc9b31ca8ee123f497ab75611f000fa91287ebaac7d",
+    "crates/ks-train/src/prefix.rs": "6e641832ca475b1976e3bbc8c6b2318ef5dae98a67e426a3a0754a8d2f4e4a91",
+    "crates/ks-train/src/prefix_acceptance.rs": "dbee0d34ed372b8ebe206036603196db27de2c8a618dbec3c67940f0d17e1f6d",
+    "crates/ks-train/src/prefix_cache.rs": "63826a84a025b9e30180004641f03a5787625013df7f3bd2580f34362ffe3fed",
+    "crates/ks-train/src/prefix_corpus.rs": "86f3606532db28cb2635a8f391a9ae9165c6c44fb4c1e3df588f8529ebbd0e3b",
+    "crates/ks-train/src/prefix_derive.rs": "7e40896783e164ce0a4068a1a916fc0c13ccd003bf92898f42b32ea7d889b0c5",
+    "crates/ks-train/src/prefix_words.rs": "3d9e089832ab3f1d0651954c6483827dd84178de28586e2093d493f6c69a1847",
+    "crates/ks-train/src/prefix_zone.rs": "b6ad41a377b95fe85e86a66fe874dcfeb6faa93d46d0ea73c435c08d103fd4a9",
+    "crates/ks-train/src/promote.rs": "38997f42eb0297a9de9311ba1c6c490da00934a09c3ea56d5e6525633334c70d",
+    "crates/ks-train/src/receipt.rs": "a7a5e50e9c92de5e6a19f8b33c57bc78382b21dde2d5e67ce5878aa01f728f07",
+    "crates/ks-train/src/replay.rs": "6e898be05e6dd6f53433b0cd1e3a2a7cd9a36240615b7f30d34382c2f94944a9",
+    "crates/ks-train/src/replay_cache.rs": "bcd8b6df08955698230a7e849692791aad25849427ac3798828dc710982099ac",
+    "crates/ks-train/src/retired/boundary_v1.rs": "c1f42e5b8451d63916e1a621dcfe36e202f7654a249c4ea4840d24ff2dc72e92",
+    "crates/ks-train/src/retired/context_frames.rs": "498bdd9c375b079c5bea08a354e3357fad9ca879037b815015456cb8e042d0a4",
+    "crates/ks-train/src/retired/context_v2.rs": "ab127b5c0b2233aa042acfbcdfff74e9ff70895a9453b123e7154094eb88edb7",
+    "crates/ks-train/src/retired/feature_two.rs": "788afb992ed8dd8f1b8e8620aa8d3d1e41b4eec895a0fd29cb8f1e058e2b935f",
+    "crates/ks-train/src/retired/mod.rs": "7f45ef4d2f82c0bf1d9fcda42a623e49e2875176fc86d20555a17de133aa2cdd",
+    "crates/ks-train/src/retired/ortho_v2.rs": "2ec3b8a043bc9181b33eac7b7ef857d260888509c9dc510b9d0e3b1d1ea1fe3b",
+    "crates/ks-train/src/retired/prefix_v1.rs": "35b05ebc8a1f8f8d7926f06a100d39be45cef76ba1c39cae35cb2147dc7fa3f3",
+    "crates/ks-train/src/retired/sources.rs": "382172ebafcdc64c677489bda4ac3f3c87386cf14dc01e34e1359eca415513b3",
+    "crates/ks-train/src/rows.rs": "70bc8bafd9a9fe5c09e207fa01ba08424de4668a733c5684886965a4a2b38d46",
+    "crates/ks-train/src/selection.rs": "3f0a91bbdd3386b3c200db449879896f61feb54679c02c30181d6fb74089ccb8",
+    "crates/ks-train/src/sequence_report.rs": "894e4509ff68b5575df3c281f3c21a267d32afcb3706d879574575e189417085",
+    "crates/ks-train/src/small_tools.rs": "ce572da052454f4c51c517c8cc7eda7733d6abf2094dbb92acfa305b824d89af",
+    "crates/ks-train/src/spans.rs": "dbc119d3d69a593e1318248836b2a506a9c30190b2826ec6600edada441e47de",
+    "crates/ks-train/src/stages.rs": "837f54687145d9c46d81674d216865105260956e6624a3f55b7e6df814d92c21",
+    "crates/ks-train/src/tools.rs": "ceb62687ab05cba87dd1164857a212b68c9826beb00af854d785239bbbe7e9cf",
+    "crates/ks-train/src/typo_evaluation.rs": "7d4d0abd581d56cdd1a58b2112510e3d32d24663a0b25a21929dde6c7285034b",
+    "crates/ks-train/src/typo_frequency.rs": "6e135d769ffb9efd981207a72a9eeefdd872fd437172cdb273c7550cbccf0214",
+    "model/boundary_v1/candidate.json": "5462c7ffa9b43ebf584f782dd1aeffc6ffe0d2323eb3ffc733277b978d968f75",
+    "model/boundary_v2/corpus.json": "56e3f873ceb8d55a180eac6eafb3eca761c974df56d8668de0ba0f8e50675b64",
+    "model/boundary_v2/seal.json": "7fbf31d10721ce14612ba9052385d936fc2e317b6049f5e3837f57f700ff3269",
+    "model/context_v1/captured/manifest.json": "e6356fa512203a7dddcacecd1fa935c562f6291fc3150c63964bb37adf63a91a",
+    "model/context_v1/scenarios.json": "a29f3a7bc324a30ef244fee885555bab3d3547682df9942d233f0e1dd0963d12",
+    "model/context_v3/baseline-context-v1.json": "121e32d42939a9be6c9e6837bb7c4a5939778fcbf0c12b248e168225dba15f47",
+    "model/context_v3/captured/manifest.json": "a42b05c124f6c4091cf0c4871abbd0a7386e297c86c587adf3e05f82c68e395c",
+    "model/context_v3/recipe.json": "c03c56d64af9597cc0af1f1ec2d2f9f89b95614aa385efb285a7743cf0d0f324",
+    "model/intent_v1/config.json": "2026433380f1a418079c8cb60eafc64cc420fc256b3c074dbb7d6389f6b275fd",
+    "model/intent_v1/sources/en_US.lm": "017a513a23bb37947a3a0e73e307066fa8ec0642075172cdcad6ea204cae68da",
+    "model/intent_v1/sources/ru_RU.lm": "e57c14eec2b78e52a2125dce2b38044d8dfe480f3964b9d118614527195ceda9",
+    "resources/identifiers.json": "ee78e0bfd679817fff89894cdeec6c91ffea30a36e19d60479da5efe3b976601",
+    "resources/lexicon-supplement-ru_RU.json": "4ba5ebf4772e7d5911163b84760691b977abc896816e86729373e18affbe1b63",
+    "resources/models/boundary-v2.json": "c363d957cf622ee4dcee18466dd12e02a74cb072b655c12072de0dbd38ea5834",
+    "resources/models/context-alnum-frequency.json": "da17a0576c2423f9f44693d5db599c3183a577021d9e1951fb47c7d08a1e13d5",
+    "resources/models/context-capitals-frequency.json": "771be14f273280c44dcfaaf36be4f34752e0803000ee978b5b2f50dc506f7ee7",
+    "resources/models/context-short-frequency.json": "02c14cced1019c689a0892f2909feecaa34eed75d1feca781f7ffafaa363fef9",
+    "resources/models/context-term-frequency.json": "4d3afe98dc9382bc6d6e541c613eecd9645f989cd51850e3218479aabbbd6db1",
+    "resources/models/double-capitals-frequency.json": "c4068ea81e93bb09ab0bae1033baef05aa951c29ecd1c901cd3bd55133894403",
+    "resources/models/layout_intent_v1.ksm": "504f53329f863fccecf17cedf74d91d1de36008cf50a7b79fbc34342cfce00e5",
+    "resources/models/ortho_v1.json": "beec9eaafcedce6062e27f294a5f7ac4193f2c744c341ea7c303c99d4b1583b5",
+    "resources/protected_tokens.txt": "40dc37014ece76bf70a3e68c6e55cdf5a196b99619f29b441b2066df634fd740"
+  },
+  "results": {
+    "active_v2": {
+      "changed_correct": 0,
+      "exact": 18,
+      "injections_before_hard_boundary": 0,
+      "length_mismatches": 0,
+      "rows": [
+        {
+          "actual": "проблема ",
+          "before_hard_boundary": 0,
+          "expected": "проблема ",
+          "original": "ghj,ktvf"
+        },
+        {
+          "actual": "предложил ",
+          "before_hard_boundary": 0,
+          "expected": "предложил ",
+          "original": "ghtlkj;bk"
+        },
+        {
+          "actual": "библиотека ",
+          "before_hard_boundary": 0,
+          "expected": "библиотека ",
+          "original": ",b,kbjntrf"
+        },
+        {
+          "actual": "которую ",
+          "before_hard_boundary": 0,
+          "expected": "которую ",
+          "original": "rjnjhe."
+        },
+        {
+          "actual": "которую, ",
+          "before_hard_boundary": 0,
+          "expected": "которую, ",
+          "original": "rjnjhe.,"
+        },
+        {
+          "actual": "привет, ",
+          "before_hard_boundary": 0,
+          "expected": "привет, ",
+          "original": "ghbdtn,"
+        },
+        {
+          "actual": "привет. ",
+          "before_hard_boundary": 0,
+          "expected": "привет. ",
+          "original": "ghbdtn."
+        },
+        {
+          "actual": "привет... ",
+          "before_hard_boundary": 0,
+          "expected": "привет... ",
+          "original": "ghbdtn..."
+        },
+        {
+          "actual": "привет; ",
+          "before_hard_boundary": 0,
+          "expected": "привет; ",
+          "original": "ghbdtn;"
+        },
+        {
+          "actual": "hello, ",
+          "before_hard_boundary": 0,
+          "expected": "hello, ",
+          "original": "hello,"
+        },
+        {
+          "actual": "hello... ",
+          "before_hard_boundary": 0,
+          "expected": "hello... ",
+          "original": "hello..."
+        },
+        {
+          "actual": "hello,world ",
+          "before_hard_boundary": 0,
+          "expected": "hello,world ",
+          "original": "hello,world"
+        },
+        {
+          "actual": "don't ",
+          "before_hard_boundary": 0,
+          "expected": "don't ",
+          "original": "don't"
+        },
+        {
+          "actual": "example.org ",
+          "before_hard_boundary": 0,
+          "expected": "example.org ",
+          "original": "example.org"
+        },
+        {
+          "actual": "path/file.py ",
+          "before_hard_boundary": 0,
+          "expected": "path/file.py ",
+          "original": "path/file.py"
+        },
+        {
+          "actual": "pm2 ",
+          "before_hard_boundary": 0,
+          "expected": "pm2 ",
+          "original": "pm2"
+        },
+        {
+          "actual": "HTTP ",
+          "before_hard_boundary": 0,
+          "expected": "HTTP ",
+          "original": "HTTP"
+        },
+        {
+          "actual": "we’re ",
+          "before_hard_boundary": 0,
+          "expected": "we’re ",
+          "original": "we’re"
+        }
+      ]
+    },
+    "legacy_no_segmentation": {
+      "changed_correct": 0,
+      "exact": 13,
+      "injections_before_hard_boundary": 8,
+      "length_mismatches": 0,
+      "rows": [
+        {
+          "actual": "про,лема ",
+          "before_hard_boundary": 1,
+          "expected": "проблема ",
+          "original": "ghj,ktvf"
+        },
+        {
+          "actual": "предло;ил ",
+          "before_hard_boundary": 1,
+          "expected": "предложил ",
+          "original": "ghtlkj;bk"
+        },
+        {
+          "actual": "библиотека ",
+          "before_hard_boundary": 0,
+          "expected": "библиотека ",
+          "original": ",b,kbjntrf"
+        },
+        {
+          "actual": "котору. ",
+          "before_hard_boundary": 1,
+          "expected": "которую ",
+          "original": "rjnjhe."
+        },
+        {
+          "actual": "котору.б ",
+          "before_hard_boundary": 1,
+          "expected": "которую, ",
+          "original": "rjnjhe.,"
+        },
+        {
+          "actual": "привет, ",
+          "before_hard_boundary": 1,
+          "expected": "привет, ",
+          "original": "ghbdtn,"
+        },
+        {
+          "actual": "привет. ",
+          "before_hard_boundary": 1,
+          "expected": "привет. ",
+          "original": "ghbdtn."
+        },
+        {
+          "actual": "привет.юю ",
+          "before_hard_boundary": 1,
+          "expected": "привет... ",
+          "original": "ghbdtn..."
+        },
+        {
+          "actual": "привет; ",
+          "before_hard_boundary": 1,
+          "expected": "привет; ",
+          "original": "ghbdtn;"
+        },
+        {
+          "actual": "hello, ",
+          "before_hard_boundary": 0,
+          "expected": "hello, ",
+          "original": "hello,"
+        },
+        {
+          "actual": "hello... ",
+          "before_hard_boundary": 0,
+          "expected": "hello... ",
+          "original": "hello..."
+        },
+        {
+          "actual": "hello,world ",
+          "before_hard_boundary": 0,
+          "expected": "hello,world ",
+          "original": "hello,world"
+        },
+        {
+          "actual": "don't ",
+          "before_hard_boundary": 0,
+          "expected": "don't ",
+          "original": "don't"
+        },
+        {
+          "actual": "example.org ",
+          "before_hard_boundary": 0,
+          "expected": "example.org ",
+          "original": "example.org"
+        },
+        {
+          "actual": "path/file.py ",
+          "before_hard_boundary": 0,
+          "expected": "path/file.py ",
+          "original": "path/file.py"
+        },
+        {
+          "actual": "pm2 ",
+          "before_hard_boundary": 0,
+          "expected": "pm2 ",
+          "original": "pm2"
+        },
+        {
+          "actual": "HTTP ",
+          "before_hard_boundary": 0,
+          "expected": "HTTP ",
+          "original": "HTTP"
+        },
+        {
+          "actual": "we’re ",
+          "before_hard_boundary": 0,
+          "expected": "we’re ",
+          "original": "we’re"
+        }
+      ]
+    },
+    "rejected_v1": {
+      "changed_correct": 0,
+      "exact": 18,
+      "injections_before_hard_boundary": 0,
+      "length_mismatches": 0,
+      "rows": [
+        {
+          "actual": "проблема ",
+          "before_hard_boundary": 0,
+          "expected": "проблема ",
+          "original": "ghj,ktvf"
+        },
+        {
+          "actual": "предложил ",
+          "before_hard_boundary": 0,
+          "expected": "предложил ",
+          "original": "ghtlkj;bk"
+        },
+        {
+          "actual": "библиотека ",
+          "before_hard_boundary": 0,
+          "expected": "библиотека ",
+          "original": ",b,kbjntrf"
+        },
+        {
+          "actual": "которую ",
+          "before_hard_boundary": 0,
+          "expected": "которую ",
+          "original": "rjnjhe."
+        },
+        {
+          "actual": "которую, ",
+          "before_hard_boundary": 0,
+          "expected": "которую, ",
+          "original": "rjnjhe.,"
+        },
+        {
+          "actual": "привет, ",
+          "before_hard_boundary": 0,
+          "expected": "привет, ",
+          "original": "ghbdtn,"
+        },
+        {
+          "actual": "привет. ",
+          "before_hard_boundary": 0,
+          "expected": "привет. ",
+          "original": "ghbdtn."
+        },
+        {
+          "actual": "привет... ",
+          "before_hard_boundary": 0,
+          "expected": "привет... ",
+          "original": "ghbdtn..."
+        },
+        {
+          "actual": "привет; ",
+          "before_hard_boundary": 0,
+          "expected": "привет; ",
+          "original": "ghbdtn;"
+        },
+        {
+          "actual": "hello, ",
+          "before_hard_boundary": 0,
+          "expected": "hello, ",
+          "original": "hello,"
+        },
+        {
+          "actual": "hello... ",
+          "before_hard_boundary": 0,
+          "expected": "hello... ",
+          "original": "hello..."
+        },
+        {
+          "actual": "hello,world ",
+          "before_hard_boundary": 0,
+          "expected": "hello,world ",
+          "original": "hello,world"
+        },
+        {
+          "actual": "don't ",
+          "before_hard_boundary": 0,
+          "expected": "don't ",
+          "original": "don't"
+        },
+        {
+          "actual": "example.org ",
+          "before_hard_boundary": 0,
+          "expected": "example.org ",
+          "original": "example.org"
+        },
+        {
+          "actual": "path/file.py ",
+          "before_hard_boundary": 0,
+          "expected": "path/file.py ",
+          "original": "path/file.py"
+        },
+        {
+          "actual": "pm2 ",
+          "before_hard_boundary": 0,
+          "expected": "pm2 ",
+          "original": "pm2"
+        },
+        {
+          "actual": "HTTP ",
+          "before_hard_boundary": 0,
+          "expected": "HTTP ",
+          "original": "HTTP"
+        },
+        {
+          "actual": "we’re ",
+          "before_hard_boundary": 0,
+          "expected": "we’re ",
+          "original": "we’re"
+        }
+      ]
+    }
+  },
+  "schema_version": 1,
+  "scope": "authored in-process regression; fixed physical keys/live layout; no native OS proof or independent model evaluation"
+}
