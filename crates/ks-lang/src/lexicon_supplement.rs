@@ -10,7 +10,7 @@
 
 use ks_cast::To as _;
 use crate::constants::LEXICON_SUPPLEMENT_MAX_BYTES;
-use crate::load_error::{json_text, py_equals_int, read_all, LoadError};
+use crate::load_error::{py_equals_int, utf8_checked, LoadError};
 use crate::tables::WordList;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
@@ -184,14 +184,10 @@ pub fn supplement_words(resource_dir: &Path, locale: &str) -> Result<WordList, L
     let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let invalid = || LoadError::value(format!("invalid lexicon supplement: {name}"));
     let mut deserializer = serde_json::Deserializer::from_reader(reader);
-    let payload = match de::Deserialize::deserialize(&mut deserializer).and_then(|payload: Supplement| deserializer.end().map(|()| payload)) {
-        Ok(payload) => payload,
-        Err(error) => {
-            let raw = read_all(&path)?;
-            let _ = json_text(&raw)?;
-            return Err(LoadError::json(&error));
-        }
-    };
+    let parsed = de::Deserialize::deserialize(&mut deserializer).and_then(|payload: Supplement| deserializer.end().map(|()| payload));
+    // The whole file is UTF-8 before its JSON is judged, as `json.loads` of the bytes decodes them first.
+    utf8_checked(&path)?;
+    let payload = parsed.map_err(|error| LoadError::json(&error))?;
     let (Some(schema_version), Some(found_locale), Some(words)) = (&payload.schema_version, payload.locale.as_ref().and_then(|v| v.as_str()), payload.words) else {
         return Err(invalid());
     };

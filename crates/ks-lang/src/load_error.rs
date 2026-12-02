@@ -80,6 +80,34 @@ pub(crate) fn read_all(path: &Path) -> Result<Vec<u8>, LoadError> {
     std::fs::read(path).map_err(|error| LoadError::os(&error, path))
 }
 
+/// `json_text` of a whole file that is parsed as a stream, without holding the file whole: it is read again in pieces,
+/// and a character cut by the end of a piece goes on to the next. `json.loads` of the bytes decodes all of them before it
+/// parses, so a byte that is no UTF-8 is an error in a field nobody reads too. Where there is one, the error is the one
+/// `json_text` gives of the whole bytes.
+pub(crate) fn utf8_checked(path: &Path) -> Result<(), LoadError> {
+    use std::io::Read as _;
+    const PIECE_BYTES: usize = 64 * 1024;
+    let mut file = std::fs::File::open(path).map_err(|error| LoadError::os(&error, path))?;
+    let mut piece = vec![0_u8; PIECE_BYTES];
+    let mut carried = 0;
+    loop {
+        let read = file.read(&mut piece[carried..]).map_err(|error| LoadError::os(&error, path))?;
+        let filled = carried + read;
+        carried = match std::str::from_utf8(&piece[..filled]) {
+            Ok(_) => 0,
+            // A character the end of the piece cut, while the file goes on.
+            Err(error) if error.error_len().is_none() && read != 0 => {
+                piece.copy_within(error.valid_up_to()..filled, 0);
+                filled - error.valid_up_to()
+            }
+            Err(_) => return json_text(&read_all(path)?).map(drop),
+        };
+        if read == 0 {
+            return Ok(());
+        }
+    }
+}
+
 /// What `json.loads` accepts of bytes before parsing: an optional byte order mark and UTF-8.
 pub(crate) fn json_text(raw: &[u8]) -> Result<&[u8], LoadError> {
     let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
@@ -109,6 +137,33 @@ pub(crate) fn py_equals_int(value: &serde_json::Value, number: i64) -> bool {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_read_in_pieces_is_utf_8_as_its_whole_bytes_are() {
+        let folder = std::env::temp_dir().join(format!("ks-lang-utf8-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("file.json");
+        let checked = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let whole = json_text(bytes).map(drop);
+            assert_eq!(utf8_checked(&path), whole, "{} bytes", bytes.len());
+            whole.is_ok()
+        };
+        // A two-byte letter cut by the end of the first piece, and by the end of every piece after it.
+        let mut cut = vec![b' '; 64 * 1024 - 1];
+        cut.extend("д".repeat(64 * 1024).as_bytes());
+        assert!(checked(&cut));
+        assert!(checked(b""));
+        assert!(checked("\u{feff}{\"слово\": 1}".as_bytes()));
+        // A byte that is no UTF-8, inside, in a later piece, and a letter the end of the file cut.
+        assert!(!checked(b"{\"x\": \"\xff\"}"));
+        let mut later = vec![b' '; 70_000];
+        later.push(0xff);
+        assert!(!checked(&later));
+        assert!(!checked(b"{\"x\": 1}\xd0"));
+        assert_eq!(utf8_checked(&folder.join("none")).unwrap_err().name, "FileNotFoundError");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn every_kind_of_failure_has_its_python_name() {

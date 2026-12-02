@@ -44,6 +44,12 @@ fn a_supplement_holds_only_sorted_strings() {
     assert!(supplement_of(&root, r#"{"schema_version": 1, "locale": "ru_RU", "words": ["абг", "абв"]}"#).is_err());
     let large = " ".repeat(8 * 1024 * 1024 + 1);
     assert!(supplement_of(&root, &large).is_err());
+    // A byte that is no UTF-8 in a field nobody reads is the file's error too, before its JSON is judged.
+    let path = root.join("lexicon-supplement-ru_RU.json");
+    std::fs::write(&path, b"{\"schema_version\": 1, \"locale\": \"ru_RU\", \"words\": [], \"note\": \"\xff\"}").unwrap();
+    assert_eq!(supplement_words(&root, "ru_RU").map(|words| words.len()).map_err(|error| error.name), Err("UnicodeDecodeError"));
+    std::fs::write(&path, b"{\"schema_version\": 1, \"note\": \"\xff\", ").unwrap();
+    assert_eq!(supplement_words(&root, "ru_RU").map(|words| words.len()).map_err(|error| error.name), Err("UnicodeDecodeError"));
     std::fs::remove_dir_all(&root).unwrap();
 }
 

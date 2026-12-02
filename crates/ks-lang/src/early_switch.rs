@@ -326,12 +326,11 @@ pub fn dictionary_stems(path: &Path, limit: usize) -> WordList {
         if bytes == 0 {
             break;
         }
-        if first_line {
-            first_line = false;
-            continue;
-        }
         let text = String::from_utf8_lossy(&raw_line);
-        for line in pystr::splitlines(&text, false) {
+        // The count line is the first of `splitlines` over the file, as the whole text was split: a piece read up to
+        // `\n` may hold more lines than one (a lone `\r` ends a line too).
+        let skip = usize::from(std::mem::take(&mut first_line));
+        for line in pystr::splitlines(&text, false).into_iter().skip(skip) {
             let head = line.split('/').next().unwrap_or("");
             let head = head.split('\t').next().unwrap_or("");
             let trimmed = pystr::strip(head);
@@ -512,6 +511,9 @@ mod tests {
         let stems = dictionary_stems(&path, 1000);
         assert_eq!(stems.iter().collect::<Vec<_>>(), ["abc", "слово"]);
         assert!(dictionary_stems(&path, 3).is_empty());
+        // A count line ended by a lone `\r` is still the only line taken for it, as `splitlines` of the whole text has it.
+        std::fs::write(&path, "2\rмама\nпапа\n").unwrap();
+        assert_eq!(dictionary_stems(&path, 1000).iter().collect::<Vec<_>>(), ["мама", "папа"]);
         assert!(dictionary_stems(&std::env::temp_dir(), 1_000_000).is_empty());
         assert_eq!(hunspell_dictionary_path(&format!("x; Hunspell: {}", path.display())), Some(path.clone()));
         std::fs::remove_file(&path).unwrap();
