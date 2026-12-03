@@ -10,8 +10,10 @@
 #            the commit, and a second run of the same jobs beside it only takes the runners the first one waits for. The
 #            jobs of a covered run read as skipped, not as passed; what the commit is worth is in the run of the tag.
 #
-# Any doubt about a candidate is `full`: the run then checks and builds everything. A tag that does not name the packaged
-# version stops the run here, before anything is published.
+# Any doubt about a candidate is `full` for a later candidate: the run then checks and builds everything, and those files
+# are tried live in their turn. A release on the commit of a candidate publishes that candidate's files or nothing: a doubt
+# stops its run, which is run again once the doubt is gone. A tag that does not name the packaged version stops the run
+# here, before anything is published.
 #
 # Reads GITHUB_REF, GITHUB_SHA, GITHUB_REPOSITORY, GITHUB_EVENT_NAME and GITHUB_WORKFLOW as a workflow sets them, and
 # writes `mode=` and `candidate=` to GITHUB_OUTPUT (to the terminal when it is not set). With a folder as the argument a
@@ -103,23 +105,34 @@ candidates="$(while IFS= read -r name; do
 done <<< "$here" | sort -rn | cut -d ' ' -f 2)"
 [[ -n "$candidates" ]] || decide full "" "no earlier candidate of $version is on this commit"
 
+# From here a doubt about the candidate is `full` for a later candidate, whose files are tried live in their turn. A
+# release on the commit of a candidate publishes that candidate's files, the ones tried live, or nothing: built again they
+# would reach everybody untried. Its run stops instead, and is run again once the doubt is gone.
+doubt() {
+    if [[ -z "$before" ]]; then
+        printf 'Tag %s is on the commit of %s and publishes its files or nothing: %s\n' "$tag" "${candidates%%$'\n'*}" "$1" >&2
+        exit 1
+    fi
+    decide full "" "$1"
+}
+
 # Every other run of this commit has ended, and in success: one that failed beside one that passed is a doubt, and so is
 # one that still goes on.
 others="$(gh run list --repo "$repository" --workflow "$workflow" --commit "$commit" --limit 50 --json databaseId,status,conclusion)" \
-    || decide full "" "the workflow runs of this commit could not be read"
+    || doubt "the workflow runs of this commit could not be read"
 jq -e --arg self "${GITHUB_RUN_ID:-}" 'all(.[]; (.databaseId | tostring) == $self or (.status == "completed" and .conclusion == "success"))' <<< "$others" > /dev/null \
-    || decide full "" "another workflow run of this commit failed or still goes on"
+    || doubt "another workflow run of this commit failed or still goes on"
 
 # The last candidate whose run checked and built everything on this commit, and passed. A candidate that itself
 # published the files of an earlier one is passed over for that earlier one.
 candidate=""
 for name in $candidates; do
     runs="$(gh run list --repo "$repository" --workflow "$workflow" --branch "$name" --event push --limit 1 --json databaseId,status,conclusion,headSha)" \
-        || decide full "" "the workflow run of $name could not be read"
+        || doubt "the workflow run of $name could not be read"
     jq -e --arg commit "$commit" 'length == 1 and .[0].status == "completed" and .[0].conclusion == "success" and .[0].headSha == $commit' <<< "$runs" > /dev/null \
         || continue
     run="$(jq -r '.[0].databaseId' <<< "$runs")"
-    jobs="$(gh run view "$run" --repo "$repository" --json jobs)" || decide full "" "the jobs of the run of $name could not be read"
+    jobs="$(gh run view "$run" --repo "$repository" --json jobs)" || doubt "the jobs of the run of $name could not be read"
     if jq -e --arg checks "$checks_job" --arg apt "$apt_job" '
         (.jobs | any(.name == $checks and .conclusion == "success"))
         and (.jobs | all(.conclusion == "success" or (.conclusion == "skipped" and .name == $apt)))' <<< "$jobs" > /dev/null; then
@@ -127,17 +140,17 @@ for name in $candidates; do
         break
     fi
 done
-[[ -n "$candidate" ]] || decide full "" "no candidate on this commit has a run that checked and built everything and passed"
+[[ -n "$candidate" ]] || doubt "no candidate on this commit has a run that checked and built everything and passed"
 
 expected=(
     "KeySwitch-Setup-$version-x64.exe" "KeySwitch-Setup-$version-arm64.exe" "KeySwitch-Setup-$version-x86.exe"
     "KeySwitch-$version-windows-x64.zip" "KeySwitch-$version-windows-arm64.zip" "KeySwitch-$version-windows-x86.zip"
     "keyswitch_${version}_amd64.deb" "KeySwitch-$version-macos-arm64.zip" "KeySwitch-$version-macos-x86_64.zip"
 )
-release="$(gh api "repos/$repository/releases/tags/$candidate")" || decide full "" "the pre-release of $candidate could not be read"
+release="$(gh api "repos/$repository/releases/tags/$candidate")" || doubt "the pre-release of $candidate could not be read"
 wanted="$(printf '%s\n' "${expected[@]}" SHA256SUMS | sort)"
 jq -e --arg wanted "$wanted" '(.draft | not) and .prerelease and (([.assets[].name] | sort | join("\n")) == $wanted)' <<< "$release" > /dev/null \
-    || decide full "" "the pre-release of $candidate does not hold exactly the files of a release"
+    || doubt "the pre-release of $candidate does not hold exactly the files of a release"
 
 if [[ -n "$files_dir" ]]; then
     # The files the candidate's run built, as that run kept them: nothing written to the pre-release since can be among them.
@@ -145,14 +158,14 @@ if [[ -n "$files_dir" ]]; then
     rm -rf -- "$files_dir" "$built"
     mkdir -p -- "$files_dir"
     gh run download "$run" --repo "$repository" --dir "$built" --pattern 'keyswitch-release-*' \
-        || decide full "" "the files the run of $candidate built are no longer kept"
+        || doubt "the files the run of $candidate built are no longer kept"
     find "$built" -type f -exec mv -- {} "$files_dir/" \;
     rm -rf -- "$built"
     [[ "$(find "$files_dir" -type f -printf '%f\n' | sort)" == "$(printf '%s\n' "${expected[@]}" | sort)" ]] \
-        || decide full "" "the run of $candidate did not build exactly the files of a release"
+        || doubt "the run of $candidate did not build exactly the files of a release"
     # Each is the file the pre-release holds, the one that was downloaded and tried.
     published="$(jq -r '.assets[] | select(.name != "SHA256SUMS") | "\(.digest // "" | sub("^sha256:"; ""))  \(.name)"' <<< "$release" | sort -k 2)"
     built_sums="$(cd -- "$files_dir" && sha256sum -- * | sort -k 2)"
-    [[ "$built_sums" == "$published" ]] || decide full "" "a file of the pre-release of $candidate is not the file its run built"
+    [[ "$built_sums" == "$published" ]] || doubt "a file of the pre-release of $candidate is not the file its run built"
 fi
 decide promote "$candidate" "its run checked and built these files on this commit"
