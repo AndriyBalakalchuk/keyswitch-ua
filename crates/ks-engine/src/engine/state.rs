@@ -247,6 +247,11 @@ impl EngineCore {
 
     /// Notice the user moving to another window.
     pub fn track_focus(&mut self) -> FocusChange {
+        self.track_focus_for("window")
+    }
+
+    /// `track_focus` for a look of `source`: the layout of the window the engine has come to is logged as that look's.
+    fn track_focus_for(&mut self, source: &str) -> FocusChange {
         let focus = self.shared.focused_window().filter(|focus| focus.window != 0);
         self.window_in_front = focus.as_ref().map_or(0, |focus| focus.window);
         let Some(focus) = focus else {
@@ -260,9 +265,27 @@ impl EngineCore {
         match previous {
             Some(previous) if previous != focus.window => {
                 self.focus_changed(previous, focus.window);
+                self.adopt_window_layout(source);
                 FocusChange { changed: true, ignore_layout: false }
             }
-            _ => FocusChange { changed: false, ignore_layout: false },
+            _ => {
+                // The first window the engine notes after its start: the layout read at the start may be of KeySwitch's
+                // own window. A layout picked before any window was noted (a replay's first move) is the user's.
+                if previous.is_none() && std::mem::take(&mut self.start_layout_unconfirmed) {
+                    self.adopt_window_layout(source);
+                }
+                FocusChange { changed: false, ignore_layout: false }
+            }
+        }
+    }
+
+    /// Take the layout of the window the engine has just come to as that window's own: Windows and macOS keep one per
+    /// window. The look that tells of the move is often not the one that sees the layout (a click, a key of another
+    /// program, a correction's own check; then the poll or the next key), and the layout seen later was booked as one
+    /// the user picked by hand: the words typed next were left as typed. A layout picked after this protects as ever.
+    fn adopt_window_layout(&mut self, source: &str) {
+        if let Ok(group) = self.backend.current_group() {
+            self.observe_group_after(i64::from(group), source, FocusChange { changed: true, ignore_layout: false });
         }
     }
 
@@ -401,7 +424,14 @@ impl EngineCore {
 
     pub fn poll_current_group(&mut self) -> EngineResult<()> {
         let group = self.backend.current_group()?;
-        self.observe_group(i64::from(group), "poll");
+        let focus = self.track_focus_for("poll");
+        if focus.changed {
+            // The move this look noticed read the layout of the window it came to (`adopt_window_layout`) after the
+            // layout above: a window that came between the two reads left above the old window's layout, which would
+            // stand over the new window's own and make the next look see the user's pick.
+            return Ok(());
+        }
+        self.observe_group_after(i64::from(group), "poll", focus);
         Ok(())
     }
 

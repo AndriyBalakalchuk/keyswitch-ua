@@ -168,6 +168,9 @@ pub struct EngineCore {
     pub manual_layout_observed_at: Option<f64>,
     pub manual_layout_source: String,
     pub manual_layout_word: bool,
+    /// The layout the engine took at its start is of whatever window was in front then, KeySwitch's own window too (after
+    /// an update it is): the first window the engine notes takes its layout as that window's own (`track_focus`).
+    pub start_layout_unconfirmed: bool,
     pub early_switch_undone: bool,
     pub pause_deferral_logged: bool,
     pub wait_deferral_logged: i64,
@@ -369,6 +372,7 @@ impl EngineCore {
             manual_layout_observed_at: None,
             manual_layout_source: String::new(),
             manual_layout_word: false,
+            start_layout_unconfirmed: false,
             early_switch_undone: false,
             pause_deferral_logged: false,
             wait_deferral_logged: 0,

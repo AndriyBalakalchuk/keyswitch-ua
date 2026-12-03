@@ -233,9 +233,11 @@ impl KeySwitchEngine {
         if self.shared.running.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let Some(core) = self.core.lock().ok().and_then(|mut core| core.take()) else {
+        let Some(mut core) = self.core.lock().ok().and_then(|mut core| core.take()) else {
             return Err(BackendError::Failed("Движок раскладки уже остановлен".to_owned()));
         };
+        // The layout read below is of the window in front, which may be KeySwitch's own.
+        core.start_layout_unconfirmed = true;
         self.shared.running.store(true, Ordering::Relaxed);
         let worker = std::thread::Builder::new().name("keyswitch-engine".to_owned()).spawn(move || run(core));
         let worker = worker.map_err(|error| BackendError::Failed(error.to_string()))?;

@@ -431,6 +431,112 @@ fn the_layout_of_another_window_is_no_choice_of_the_users() {
     bundle.clean();
 }
 
+/// The layout of a window is its own also when the engine sees it later than the move: a click, or a key of another
+/// program, tells of the move, and the poll or the next key shows the layout. The first window after the start, which
+/// comes after the program's own window, is no exception. Both were booked as a layout the user picked by hand, and the
+/// words typed next were left as typed with the hint that the layout had been switched by hand.
+#[test]
+fn the_layout_seen_after_the_move_is_the_windows_own() {
+    let mut bundle = Bundle::load(None);
+    let mut session = bundle.session("app", 0, Vec::new());
+    session.backend.focus(1, "app");
+    press_in(&mut session, 'g', 0);
+    session.backend.focus(2, "app");
+    session.backend.set_group(1);
+    session.pointer();
+    session.select_layout(1);
+    assert_eq!(session.core.manual_layout_group, None, "the layout the poll saw after a click told of the move");
+    session.select_layout(0);
+    assert_eq!(session.core.manual_layout_group, Some(0), "a layout picked in the window after that");
+    // A move the poll itself notices: the layout it read before it looked at the window is the new window's own too.
+    session.backend.focus(3, "app");
+    session.backend.set_group(1);
+    session.idle(1.0);
+    assert_eq!((session.core.manual_layout_group, session.core.shared.current_group()), (None, 1), "the poll that noticed the move");
+    session.select_layout(0);
+    assert_eq!(session.core.manual_layout_group, Some(0), "a layout picked in that window");
+    bundle.give_back(session);
+
+    let mut session = bundle.session("app", 0, Vec::new());
+    // As `start()` marks it: the layout read at the start is of the window in front, the program's own here.
+    session.core.start_layout_unconfirmed = true;
+    session.backend.set_own(true);
+    press_in(&mut session, 'g', 0);
+    session.backend.set_own(false);
+    session.backend.focus(2, "firefox");
+    session.select_layout(1);
+    assert_eq!(session.core.manual_layout_group, None, "the first window after the program's own one");
+    session.select_layout(0);
+    assert_eq!(session.core.manual_layout_group, Some(0), "a layout picked in that window after that");
+    bundle.give_back(session);
+
+    // The word typed in the window the click went to is judged as any other: the window came with the English layout,
+    // and `ghbdtn` typed in it becomes `привет`.
+    let mut session = bundle.session("app", 0, Vec::new());
+    session.backend.focus(1, "app");
+    type_text(&mut session, "привет ");
+    session.backend.focus(2, "firefox");
+    session.backend.set_group(0);
+    session.pointer();
+    session.idle(1.0);
+    assert_eq!(session.core.manual_layout_group, None, "the layout the window came with");
+    // The keys of the word in the English layout, whatever layout an early switch puts under them.
+    for character in "ghbdtn ".chars() {
+        press_key_of(&mut session, character, 0);
+    }
+    session.idle(1.0);
+    assert!(session.backend.text().iter().collect::<String>().ends_with(" привет "), "the word typed in the window the click went to");
+    bundle.give_back(session);
+    bundle.clean();
+}
+
+/// A layout the user picks still protects the next word when no window came between: the window the engine takes the
+/// layout of is the one it has just come to, never the one the user stays in.
+#[test]
+fn a_layout_picked_in_the_window_protects_as_ever() {
+    let mut bundle = Bundle::load(None);
+    // Another window in the same layout, then a pick there.
+    let mut session = bundle.session("app", 0, Vec::new());
+    session.backend.focus(1, "app");
+    press_in(&mut session, 'g', 0);
+    session.backend.focus(2, "app");
+    session.pointer();
+    session.idle(1.0);
+    assert_eq!(session.core.manual_layout_group, None, "the window came in the layout the engine had");
+    session.select_layout(1);
+    assert_eq!(session.core.manual_layout_group, Some(1), "a pick in the window after the move");
+    bundle.give_back(session);
+
+    // The program's own window and back: no window came between, and a pick after it protects.
+    let mut session = bundle.session("app", 0, Vec::new());
+    session.backend.focus(1, "app");
+    press_in(&mut session, 'g', 0);
+    session.backend.set_own(true);
+    session.pointer();
+    session.idle(1.0);
+    session.backend.set_own(false);
+    session.pointer();
+    session.idle(1.0);
+    assert_eq!(session.core.manual_layout_group, None, "back in the window, in its layout");
+    session.select_layout(1);
+    assert_eq!(session.core.manual_layout_group, Some(1), "a pick after the visit to the program's own window");
+    bundle.give_back(session);
+
+    // Another field of the same window (Windows names the control that has the keyboard): its layout is the window's,
+    // and a pick after the move protects.
+    let mut session = bundle.session("app", 0, Vec::new());
+    session.backend.set_key_window(Some(100));
+    session.backend.focus(1, "app");
+    press_in(&mut session, 'g', 100);
+    session.backend.focus(2, "app");
+    press_in(&mut session, 'g', 100);
+    assert_eq!(session.core.manual_layout_group, None, "another field of the window, in the layout of the window");
+    session.select_layout(1);
+    assert_eq!(session.core.manual_layout_group, Some(1), "a pick in the other field");
+    bundle.give_back(session);
+    bundle.clean();
+}
+
 /// A word that stands as a hotkey of the user's left it is theirs when they go back into it. `ру` after a Russian word
 /// became `he`, Pause brought `ру` back, and a full stop typed over the space after it made it `he/` again: Backspace
 /// took the space away, the word was open again and was judged at the full stop as a word just typed.

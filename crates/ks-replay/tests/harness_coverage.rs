@@ -45,11 +45,14 @@ fn a_caret_after_a_letter_and_before_a_space_gets_one_space_before_it() {
 }
 
 #[test]
-fn a_window_that_answers_slowly_still_answers_its_layout() {
+fn a_window_that_answers_slowly_still_answers_its_layout_and_its_application() {
     let backend = Backend::new("app", 1, Vec::new());
     assert_eq!(backend.current_group().ok(), Some(1), "no stall asked for: it answers at once");
     backend.set_stall(Duration::from_millis(2));
     assert_eq!(backend.current_group().ok(), Some(1));
+    // The engine that hangs in the backend (`deferred.rs`) now hangs in the layout of the first window it takes, before
+    // it asks for the application: the application's stall is asked here.
+    assert_eq!(backend.active_application(), "app");
     backend.set_failing(true);
     assert!(backend.current_group().is_err());
 }

@@ -60,6 +60,12 @@ pub(crate) struct Tape {
     pub future: Vec<(String, Value)>,
     /// The entry in progress takes the press of a quote key (`quote_pressed`).
     pub quote_press: bool,
+    /// The last read of the window in front found another window than the read before it: the Rust engine reads the
+    /// layout of the window it has come to there (`EngineCore::adopt_window_layout`), and the Python did not.
+    pub window_moved: bool,
+    /// That read of the layout found none in a trace that never read a layout: the backend answers it as a layout that
+    /// cannot be read (`current_group`).
+    pub layout_unread: bool,
 }
 
 /// Whether the keys an entry takes hold the press of a quote key: there the Rust engine reads the field to see whether
@@ -70,7 +76,7 @@ pub(crate) fn quote_pressed(keys: impl IntoIterator<Item = KeyEvent>) -> bool {
 
 impl Tape {
     pub(crate) fn new(clock: Arc<AtomicU64>, status: String) -> Tape {
-        Tape { calls: Vec::new(), at: 0, difference: None, status, clock, shared: Weak::new(), pure: Vec::new(), future: Vec::new(), quote_press: false }
+        Tape { calls: Vec::new(), at: 0, difference: None, status, clock, shared: Weak::new(), pure: Vec::new(), future: Vec::new(), quote_press: false, window_moved: false, layout_unread: false }
     }
 
     /// Whether a read of the field the Rust engine makes now has none of the Python's to answer it: the press of a quote,
@@ -184,13 +190,22 @@ impl Tape {
         self.skip_foreign();
         if is_pure(method) {
             // A pure read has no effect: what counts is the answer, not how many times either engine asked.
+            let after_move = method == LAYOUT_READ && std::mem::take(&mut self.window_moved);
             let mut ahead = self.at;
             while self.calls.get(ahead).is_some_and(|call| call["m"] != method && is_pure(call["m"].as_str().unwrap_or(""))) {
                 ahead += 1;
             }
             if self.calls.get(ahead).is_none_or(|call| call["m"] != method) {
                 let known = self.pure.iter().find(|(name, _)| name == method).map(|(_, answer)| answer.clone());
-                return if let Some(answer) = known.or_else(|| self.first_read(method)) { Some(answer) } else {
+                return if let Some(answer) = known.or_else(|| self.first_read(method)) {
+                    Some(answer)
+                } else if after_move {
+                    // The layout of the window the engine has come to, in a trace that never read a layout: answered as a
+                    // layout that cannot be read (`current_group`), the look takes nothing, and the layout comes from the
+                    // key as it did in the Python. The look itself is checked by the engine's own tests (`guards.rs`).
+                    self.layout_unread = true;
+                    None
+                } else {
                     self.note(format!("{method} read where the Python never read it"), String::new());
                     None
                 };
@@ -199,7 +214,11 @@ impl Tape {
                 self.pass_pure();
             }
             let call = self.calls[self.at].clone();
-            self.remember(method, pure_answer(&call));
+            let answer = pure_answer(&call);
+            if method == WINDOW_READ {
+                self.window_moved = self.pure.iter().any(|(name, known)| name == method && *known != answer);
+            }
+            self.remember(method, answer);
             self.follow_clock(&call);
             self.at += 1;
             return Some(call);
@@ -264,7 +283,13 @@ impl Tape {
     }
 }
 
-const PURE_READS: [&str; 3] = ["active_application", "focused_window", "current_group"];
+const PURE_READS: [&str; 3] = ["active_application", WINDOW_READ, LAYOUT_READ];
+
+/// The backend's read of the window in front, as a trace names its method.
+const WINDOW_READ: &str = "focused_window";
+
+/// The backend's read of the layout, as a trace names its method.
+const LAYOUT_READ: &str = "current_group";
 
 /// The field reader's read of the field, as a trace names its method.
 const FIELD_READ: &str = "read";
@@ -415,7 +440,11 @@ impl InputBackend for TraceBackend {
     }
 
     fn current_group(&self) -> Result<i32, BackendError> {
-        self.int_answer("current_group", json!([]))
+        let answer = self.int_answer(LAYOUT_READ, json!([]));
+        if std::mem::take(&mut self.lock().layout_unread) {
+            return Err(BackendError::Failed("the trace read no layout".to_owned()));
+        }
+        answer
     }
 
     fn switch_group(&self, group: i32) -> Result<(), BackendError> {
@@ -778,6 +807,21 @@ mod tests {
         tape.lock().expect("not poisoned").look_ahead(&[json!({"o": "b", "m": "current_group", "r": 1}), json!({"o": "b", "m": "current_group", "r": 0})]);
         assert_eq!(tape.lock().expect("not poisoned").take("b", "current_group", json!([])), Some(json!({"r": 1})));
         assert_eq!(noted(&tape), None);
+        // The layout of the window the engine has just come to, in a trace that read none, cannot be read; a read of the
+        // window that finds the same window is no move, and a layout read after it is a difference as ever.
+        let windows = json!([
+            {"o": "b", "m": "focused_window", "r": {"window": 1}},
+            {"o": "b", "m": "focused_window", "r": {"window": 2}},
+            {"o": "b", "m": "focused_window", "r": {"window": 2}},
+        ]);
+        let backend = backend(&windows, all());
+        assert_eq!(backend.focused_window().map(|focus| focus.window), Some(1));
+        assert_eq!(backend.focused_window().map(|focus| focus.window), Some(2));
+        assert!(backend.current_group().is_err(), "the layout of the window the engine came to");
+        assert_eq!(noted(&backend.tape), None);
+        assert_eq!(backend.focused_window().map(|focus| focus.window), Some(2));
+        assert_eq!(backend.current_group().ok(), Some(0));
+        assert_eq!(noted(&backend.tape).as_deref(), Some("current_group read where the Python never read it"));
     }
 
     #[test]
