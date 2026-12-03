@@ -73,6 +73,16 @@ fn a_policy_with_a_model_and_no_orthotactic_file_still_starts() {
     assert!(policy.model.is_some() && policy.ortho.is_none());
 }
 
+/// A folder with no models in it, as a program finds when nothing is installed: it starts with neither model and says why.
+#[test]
+fn a_policy_in_a_folder_with_no_models_starts_with_none() {
+    let resources = Resources::new(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/no-such-folder")));
+    let policy = ContextPolicy::new(&resources, None, None, None);
+    assert!(policy.model.is_none() && policy.ortho.is_none());
+    assert!(policy.ortho_status.starts_with("unavailable: "), "{}", policy.ortho_status);
+    assert!(!policy.status.is_empty());
+}
+
 #[test]
 fn a_word_of_no_letters_is_not_looked_for_in_the_field() {
     let resources = resources();
