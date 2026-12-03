@@ -584,6 +584,24 @@ fn the_release_command() {
     assert_eq!(in_git(&tree.root, &["tag", "--list", "v1.3.0-rc1"]), "v1.3.0-rc1");
     refused(&project("release-candidate-gate").release_with(&candidate, &[("KS_FAIL_GATE", "plain")]), "the owner's typing against");
     refused(&project("release-candidate-engine").release_with(&candidate, &[("KS_FAIL_STEP", "engine")]), "the boundary regressions");
+    // A candidate does not wait for a run of the commit it starts from: the run of its tag checks the candidate's commit
+    // whole. A run still going, or one that passed without checking everything, is no reason to stop; a run that failed
+    // is, before the checks made here or after them.
+    let started = |name: &str, answers: &[&str]| {
+        let tree = project(&format!("release-candidate-{name}"));
+        tree.answers(answers);
+        tree.jobs(7, STOOD_ASIDE);
+        tree.release_with(&candidate, &[("KS_FAIL_CARGO", "test"), ("KS_FAIL_STEP", "gates")])
+    };
+    let (going, aside, failed) = (runs(&[run(7, "in_progress", "", "main")]), runs(&[run(7, "completed", "success", "main")]), runs(&[run(7, "completed", "failure", "main")]));
+    let done = started("going", &[&going, &aside]);
+    assert!(done.status.success() && said(&done).contains("makes every other check") && !said(&done).contains("no run of the workflow"), "{}", said(&done));
+    let at_once = started("failed", &[&failed]);
+    refused(&at_once, "the workflow on the commit");
+    assert!(!said(&at_once).contains("$ the trainer"), "refused before the checks made here: {}", said(&at_once));
+    let later = started("failed-later", &[&going, &failed]);
+    refused(&later, "the run ended with failure");
+    assert!(said(&later).contains("$ the trainer"), "refused after the checks made here: {}", said(&later));
     // A release on the commit of that candidate, once the run of the candidate's tag has checked it whole: the files of the
     // candidate are published, and nothing is checked a second time. The tag is on the candidate's commit.
     let mut release: Vec<&str> = whole_arguments.to_vec();
@@ -599,12 +617,13 @@ fn the_release_command() {
     assert!(done.status.success() && said(&done).contains("v1.3.0-rc1 passed every other check on this commit"), "{}", said(&done));
     assert!(said(&done).contains("the run published the files of v1.3.0-rc1") && said(&done).contains("is released"), "{}", said(&done));
     assert_eq!(in_git(&tree.root, &["rev-parse", "v1.3.0^{commit}"]), in_git(&tree.root, &["rev-parse", "v1.3.0-rc1^{commit}"]));
-    // The run of the tag may still build everything anew (the files its candidate's run built are kept for a time only):
-    // what it did is read from the run, and said.
+    // A run of the tag that built everything anew published files nobody tried live: what it did is read from the run, and
+    // the release fails.
     tree.answers(&[&both, &both, &of_the_tag]);
     tree.jobs(9, CHECKED);
-    let done = tree.release_with(&whole_arguments, &[("KS_FAIL_CARGO", "test"), ("KS_SAME_REPORT", "1")]);
-    assert!(done.status.success() && said(&done).contains("built everything anew instead of publishing the files of v1.3.0-rc1"), "{}", said(&done));
+    let anew = tree.release_with(&whole_arguments, &[("KS_FAIL_CARGO", "test"), ("KS_SAME_REPORT", "1")]);
+    refused(&anew, "built everything anew instead of publishing the files of v1.3.0-rc1");
+    assert!(!said(&anew).contains("is released"), "{}", said(&anew));
     // Not that release: the reports changed after the candidate, the run that passed was of a tag that is no candidate of
     // this version, or the candidate's run had nothing to check. Every check is then made here.
     let other = |name: &str, answer: &str, same_report: &str| {

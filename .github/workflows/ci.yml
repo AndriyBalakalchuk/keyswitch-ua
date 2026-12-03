@@ -555,7 +555,9 @@ jobs:
             part: all
             packages: -p ks-mac -p ks-backend -p ks-config -p ks-updates -p ks-ui -p logcourier
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 200
+    # The longest part takes about twenty minutes: an hour leaves room for a slow runner, and a part that hangs stops the
+    # run well before three hours.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: Toolchain

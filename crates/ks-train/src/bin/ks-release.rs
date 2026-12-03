@@ -14,8 +14,9 @@
 //! run of the tag makes on every system, so a candidate leaves it to that run, which the command waits for; a failed run
 //! costs a candidate number. A release on the very commit of a candidate that passed leaves it to the run that candidate
 //! had, and the run of its own tag publishes the candidate's files; any other release makes every check here first,
-//! since its tag cannot be taken back. Either way the workflow must already have checked the commit the release starts
-//! from.
+//! since its tag cannot be taken back, and the workflow must already have checked the commit it starts from. A candidate
+//! does not wait for a run of the commit it starts from: the run of its tag checks the candidate's own commit whole, and a
+//! run of the commit before it would check the same code a second time. It only refuses a commit a run of which failed.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 use ks_cast::To as _;
 use std::path::{Path, PathBuf};
@@ -504,6 +505,17 @@ fn checked_commit(root: &Path, options: &Options, wait: bool) -> Result<Vec<Pass
     }
 }
 
+/// Refuses the commit a candidate starts from when a run of it is known to have failed: the candidate would fail the same
+/// way. A run that passed, one that still goes on, none at all, or an answer `gh` did not give leaves the commit to the
+/// run of the candidate's tag, which checks it whole.
+fn no_failed_run(root: &Path) -> Result<(), String> {
+    let head = output(root, "git", &["rev-parse", "HEAD"])?;
+    match runs_so_far(root, ["--commit", &head], RUNS_OF_A_COMMIT) {
+        Ok(Runs::Failed(why)) => Err(format!("the workflow on the commit {head}: {why}")),
+        Ok(Runs::Passed(_) | Runs::Going) | Err(_) => Ok(()),
+    }
+}
+
 /// The candidate whose files a release publishes: a candidate of this version whose run checked this very commit whole
 /// and passed, when the tree holds nothing more to commit. The workflow run of the release's tag then publishes those
 /// files instead of building others.
@@ -519,13 +531,17 @@ fn published_candidate(root: &Path, options: &Options, passed: &[Passed]) -> Res
 /// only when no workflow run has made it, or will make it before the tag is final. Gives the candidate whose files the
 /// run of the release's tag is to publish, when there is one.
 fn run_checks(root: &Path, options: &Options) -> Result<Option<String>, String> {
-    checked_commit(root, options, false)?;
-    own_checks(root, options)?;
-    let passed = checked_commit(root, options, true)?;
     if options.candidate.is_some() {
+        // Asked before the minutes of the checks made here, and again after them: a run may have failed meanwhile.
+        no_failed_run(root)?;
+        own_checks(root, options)?;
+        no_failed_run(root)?;
         println!("    the workflow run of the candidate's tag makes every other check");
         return Ok(None);
     }
+    checked_commit(root, options, false)?;
+    own_checks(root, options)?;
+    let passed = checked_commit(root, options, true)?;
     let candidate = published_candidate(root, options, &passed)?;
     match &candidate {
         Some(candidate) => println!("    {candidate} passed every other check on this commit: none is repeated here, and the run of the release's tag is to publish its files"),
@@ -596,10 +612,11 @@ fn release(root: &Path, options: &Options) -> Result<(), String> {
         return Ok(());
     }
     println!("[7] waiting for the release workflow");
-    // What the run did with the candidate is its own decision (packaging/ci-plan.sh), so it is read, not assumed.
+    // What the run did with the candidate is its own decision (packaging/ci-plan.sh), so it is read, not assumed. Files built
+    // anew were never tried live: packaging/ci-plan.sh stops such a run, and one that did it all the same is a failure.
     match (candidate, wait_for_workflow(root, &tag, options)?) {
         (Some(candidate), false) => println!("    the run published the files of {candidate}"),
-        (Some(candidate), true) => println!("    the run checked and built everything anew instead of publishing the files of {candidate}: its plan job says why"),
+        (Some(candidate), true) => return Err(format!("the run of {tag} checked and built everything anew instead of publishing the files of {candidate}, the ones tried live: its plan job says why")),
         (None, _) => {}
     }
     println!("[8] verifying the published release");
