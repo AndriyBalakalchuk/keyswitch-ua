@@ -39,24 +39,88 @@ fn copy_folder(from: &Path, to: &Path) {
     }
 }
 
+/// The replays of the rejected and retired families themselves (`retired <family> --replay` over the repository) are not
+/// made here: CI makes them in the trainer's job on every run and in the `models` part of the measure of coverage
+/// (packaging/coverage.sh), and ks-release before a release that no candidate went before. A third time here they took
+/// the longest part of the measure longer still. Here: the engine report of context-v2, written to a file, and what is
+/// refused.
 #[test]
-fn every_rejected_or_retired_model_replays() {
+fn the_context_engine_report_is_written_and_an_unknown_family_refused() {
     let root = tree();
-    let folder = scratch("retired");
-    for family in ["boundary-v1", "prefix-v1", "ortho-v2", "context-v2"] {
-        done(&run(on(&root, &["retired", family]).arg("--replay")));
-    }
-    let output = folder.join("context-engine.json");
+    let output = scratch("retired").join("context-engine.json");
     done(&run(on(&root, &["retired", "context-engine"]).arg("--output").arg(&output)));
     assert!(output.is_file());
-    done(&run(&mut on(&root, &["retired", "context-engine"])));
     refused(&run(&mut on(&root, &["retired", "unheard-of"])), "unknown retired family");
     refused(&run(&mut on(Path::new("/nonexistent"), &["retired", "boundary-v1"])), "");
+}
+
+/// The same report with no file to write: only said. A test of its own, so that the two replays of context-v2 run side by
+/// side.
+#[test]
+fn the_context_engine_report_is_said_without_a_file() {
+    done(&run(&mut on(&tree(), &["retired", "context-engine"])));
+}
+
+/// The prefix test split of a small tree cut down to two rows of each category, length and profile, and the rows of the
+/// sequences the kept report names as failed (a replay that does not come out exact is recorded as an example), with the
+/// receipt's pin of it: the replay of the prefix model over it takes seconds, where the whole split takes ten minutes in
+/// the measure of coverage. The whole split is replayed by ks-release before every release (`the prefix replay`).
+fn small_prefix_split(small: &Path) {
+    use std::io::{Read as _, Write as _};
+    #[derive(serde::Deserialize)]
+    struct Row {
+        sequence: i64,
+        category: String,
+        length: i64,
+        profile: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Example {
+        sequence: i64,
+    }
+    #[derive(serde::Deserialize)]
+    struct Report {
+        examples: Vec<Example>,
+    }
+    let report: Report = ks_text::json::loads(std::fs::read(small.join("model/prefix_v1/engine-report.json")).expect("the kept report")).expect("a report");
+    let failed: std::collections::BTreeSet<i64> = report.examples.iter().map(|example| example.sequence).collect();
+    assert!(!failed.is_empty(), "the kept report names a sequence that failed");
+    let split = small.join("model/prefix_v1/test.jsonl.gz");
+    let whole = std::fs::read(&split).expect("the split");
+    let mut text = String::new();
+    flate2::read::MultiGzDecoder::new(whole.as_slice()).read_to_string(&mut text).expect("the split reads");
+    let mut taken: std::collections::BTreeMap<(String, i64, String), usize> = std::collections::BTreeMap::new();
+    let mut kept = String::new();
+    for line in text.lines() {
+        let row: Row = ks_text::json::loads(line).expect("a row of the split");
+        let count = taken.entry((row.category, row.length, row.profile)).or_insert(0);
+        if *count < 2 || failed.contains(&row.sequence) {
+            *count += 1;
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(kept.as_bytes()).expect("in memory");
+    let packed = encoder.finish().expect("in memory");
+    // The split is the repository's through a link: the link goes, and the cut split is the small tree's own.
+    std::fs::remove_file(&split).expect("the link goes");
+    std::fs::write(&split, &packed).expect("a split");
+    let receipt = small.join("model/prefix_v1/corpus.json");
+    let pins = std::fs::read_to_string(&receipt).expect("the receipt");
+    let pinned = digest(&whole);
+    assert_eq!(pins.matches(&pinned).count(), 1, "the receipt pins the split once");
+    std::fs::write(&receipt, pins.replace(&pinned, &digest(&packed))).expect("a file");
 }
 
 #[test]
 fn the_engine_reports_are_refreshed_and_then_hold() {
     let small = small_tree("engine-reports", &recipe());
+    // The prefix report of the cut split, written once: the kept report is of the whole split, and a refresh may not change
+    // what a report selected.
+    small_prefix_split(&small);
+    std::fs::remove_file(small.join("model/prefix_v1/engine-report.json")).expect("the report goes");
+    done(&run(on(&small, &["engine", "prefix"]).args(["--jobs", "2"])));
     for (which, report) in [("boundary", "model/boundary_v1/engine-regression.json"), ("prefix", "model/prefix_v1/engine-report.json")] {
         // The kept report is what an older program said, whatever the repository holds: the refresh replaces it and keeps it in the history under its digest.
         let report = small.join(report);
