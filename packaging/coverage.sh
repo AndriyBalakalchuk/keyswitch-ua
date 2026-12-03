@@ -59,6 +59,8 @@ jobs="${KS_COVERAGE_JOBS:-4}"
 # or those of the trainer a test starts with `--jobs 2`. Two programs share no counters. The integration tests therefore
 # run apart: one program for each core the run may use, held to that core (a trainer it starts stays there too) and
 # running its tests one after another; the tests of all the programs a step names are dealt out to the cores in turn.
+# Held, because the threads of a trainer a test starts would otherwise spread over the cores again: on a Xeon 6975P-C
+# the tests of the part trainer-rest took 1744 s as before, 1245 s apart but free to move and 913 s apart and held.
 cores=()
 IFS=, read -ra ranges < <(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status)
 for range in "${ranges[@]}"; do
