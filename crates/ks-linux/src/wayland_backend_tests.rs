@@ -719,7 +719,7 @@ fn a_selection_is_typed_run_by_run_in_the_layouts_that_have_its_characters() {
 #[test]
 fn what_the_compositor_knows_is_asked_through() {
     let (api, backend, _events) = make();
-    assert_eq!(backend.layouts(), Ok((EN, RU)));
+    assert_eq!(backend.layouts(), Ok(vec![("us".to_owned(), EN), ("ru".to_owned(), RU)]));
     assert_eq!(backend.window_process_id(WINDOW), 4242);
     assert_eq!(backend.window_origin(WINDOW), api.window_origin(WINDOW));
     assert_eq!(backend.position_window("окно", WINDOW, 1, 2), api.position_window("окно", WINDOW, 1, 2));

@@ -50,7 +50,7 @@ impl FieldReader for SensitiveAtspiReader {
         if guard.is_none()
             && let Ok(api) = atspi_bus::connect()
         {
-            *guard = Some(AtspiFieldReader::new(Box::new(api), Some(Arc::clone(&self.process_for_window))));
+            *guard = Some(AtspiFieldReader::new(api, Some(Arc::clone(&self.process_for_window))));
         }
         guard.as_ref().and_then(|r| r.read_field(application, window).ok().flatten())
     }

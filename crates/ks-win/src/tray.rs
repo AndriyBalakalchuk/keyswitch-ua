@@ -196,7 +196,9 @@ impl Tray {
         data.uFlags = flags;
         data.uCallbackMessage = self.callback_message;
         data.hIcon = icon;
-        copy_text(&mut data.szTip, tip);
+        let mut tip_buf = [0u16; 128];
+        copy_text(&mut tip_buf, tip);
+        data.szTip = tip_buf;
         data
     }
 

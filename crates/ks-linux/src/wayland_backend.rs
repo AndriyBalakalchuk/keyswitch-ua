@@ -306,7 +306,7 @@ impl WaylandBackend {
         self.inner.running.load(Ordering::SeqCst)
     }
 
-    pub fn layouts(&self) -> Result<(i64, i64), BackendError> {
+    pub fn layouts(&self) -> Result<Vec<(String, i64)>, BackendError> {
         self.inner.layouts()
     }
 

@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ks_backend::InputBackend;
 use ks_config::logsetup;
 use ks_text::pyjson::{Indent, JsonOptions, json_dumps};
 use serde_json::json;
@@ -116,15 +115,7 @@ pub fn resource_dir() -> PathBuf {
 #[must_use]
 pub fn selection_factory() -> SelectionFactory {
     Box::new(|process_for_window: ProcessForWindow| {
-        Box::new(AtspiSelectionReader::new(
-            Box::new(|| {
-                atspi_bus::connect().map(|api| {
-                    let boxed: Box<dyn crate::atspi_context::AtspiApi> = Box::new(api);
-                    boxed
-                })
-            }),
-            process_for_window,
-        ))
+        Box::new(AtspiSelectionReader::new(Box::new(atspi_bus::connect), process_for_window))
     })
 }
 
@@ -172,13 +163,13 @@ pub fn main(arguments: &[String]) -> i32 {
         return crate::wayland_native::run_wayland_input_helper(socket);
     }
     if args.enable_wayland_input {
-        return i32::from(!crate::wayland_access::enable_wayland_input());
+        return crate::wayland_access::enable_command();
     }
     if args.disable_wayland_input {
-        return i32::from(!crate::wayland_access::disable_wayland_input());
+        return crate::wayland_access::disable_command();
     }
 
-    crate::platform::install_platform();
+    crate::platform::install();
     logsetup::configure_logging(None);
     if args.diagnose {
         return diagnose();

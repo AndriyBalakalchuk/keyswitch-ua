@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust toolchain & cross-check targets
         run: |
           packaging/toolchain.sh clippy x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc x86_64-apple-darwin
@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust toolchain & GTK4/Adwaita dev packages
         run: |
           packaging/toolchain.sh clippy
@@ -64,7 +64,7 @@ jobs:
           cat diag.json
           test "$code" -eq 0 -o "$code" -eq 1
           jq -e '.keyswitch_ua != null' diag.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: keyswitch-release-deb
           path: out/keyswitch_*.deb
@@ -76,14 +76,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: windows-2022
+          - runner: windows-2025
             architecture: x64
           - runner: windows-11-arm
             architecture: arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust toolchain
         shell: bash
         run: packaging/toolchain.sh
@@ -100,12 +100,11 @@ jobs:
         shell: pwsh
         run: |
           $setup = (Get-ChildItem out\KeySwitch-Setup-*.exe).FullName
-          $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru
-          $null = $p.Handle
-          if (-not $p.WaitForExit(180000) -or $p.ExitCode -ne 0) { throw "Installer failed ($($p.ExitCode))" }
+          $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer failed ($($p.ExitCode))" }
           $app = "$env:LOCALAPPDATA\Programs\KeySwitchUA\KeySwitch.exe"
           & $app --version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: keyswitch-release-windows-${{ matrix.architecture }}
           path: |
@@ -119,7 +118,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-15
             architecture: arm64
           - runner: macos-15-intel
             architecture: x86_64
@@ -132,7 +131,7 @@ jobs:
       NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
       NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust toolchain
         run: packaging/toolchain.sh clippy
       - name: Clippy & test macOS crate
@@ -182,7 +181,7 @@ jobs:
           archive="$(find dist -maxdepth 1 -name 'KeySwitch-*-macos-*.zip' -print -quit)"
           rm -f "$archive"
           ditto -c -k --keepParent "$bundle" "$archive"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: keyswitch-release-macos-${{ matrix.architecture }}
           path: dist/KeySwitch-*-macos-*.zip
@@ -196,8 +195,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: keyswitch-release-*
           path: assets

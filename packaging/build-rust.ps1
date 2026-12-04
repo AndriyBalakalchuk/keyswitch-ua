@@ -75,20 +75,22 @@ $Icon = Join-Path $ResourceStage "keyswitch.ico"
 Copy-Item -LiteralPath (Join-Path $ProjectDirectory "packaging\windows\keyswitch.ico") -Destination $Icon
 
 # Verify the staged executable runs --diagnose cleanly.
-$Probe = Join-Path $ProjectDirectory "dist\post-build-diagnostics.json"
 $env:KEYSWITCH_CONFIG_DIR = Join-Path $ProjectDirectory "dist\post-build-config"
 $env:KEYSWITCH_DATA_DIR = Join-Path $ProjectDirectory "dist\post-build-data"
 New-Item -ItemType Directory -Force $env:KEYSWITCH_CONFIG_DIR, $env:KEYSWITCH_DATA_DIR | Out-Null
-$Process = Start-Process -FilePath (Join-Path $Stage "KeySwitch.exe") -ArgumentList "--diagnose" -RedirectStandardOutput $Probe -PassThru
-$null = $Process.Handle
-if (-not $Process.WaitForExit(30000)) {
-    $Process.Kill()
-    throw "Post-build diagnostics timed out after 30 seconds"
+$PrevPref = $ErrorActionPreference
+try {
+    $ErrorActionPreference = "Continue"
+    $ProbeText = (& (Join-Path $Stage "KeySwitch.exe") "--diagnose" | Out-String)
+    $ProbeCode = $LASTEXITCODE
 }
-if ($Process.ExitCode -notin @(0, 1)) {
-    throw "Post-build diagnostics failed with exit code $($Process.ExitCode)"
+finally {
+    $ErrorActionPreference = $PrevPref
 }
-$Diagnostics = Get-Content -LiteralPath $Probe -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($ProbeCode -notin @(0, 1)) {
+    throw "Post-build diagnostics failed with exit code $ProbeCode"
+}
+$Diagnostics = $ProbeText | ConvertFrom-Json
 if (-not $Diagnostics.keyswitch_ua) { throw "Unexpected diagnostics payload from staged KeySwitch.exe" }
 Remove-Item Env:KEYSWITCH_CONFIG_DIR, Env:KEYSWITCH_DATA_DIR
 

@@ -49,14 +49,7 @@ pub fn platform_description() -> String {
     format!("{}-{}-{}-with-glibc{glibc}", field(&name.sysname), field(&name.release), field(&name.machine))
 }
 
-/// Asks glibc to return the free pages of its heap to the system.
-fn trim_heap() -> bool {
-    // SAFETY: `malloc_trim` takes a pad size and touches only the allocator's own bookkeeping.
-    unsafe { libc::malloc_trim(0) != 0 }
-}
-
-/// Fixes the size from which glibc maps a block of the heap on its own (`HEAP_MMAP_THRESHOLD_BYTES`): left to itself it
-/// moves the threshold up while the models are read, and the heap of a running program stays larger.
+/// Fixes the size from which glibc maps a block of the heap on its own (`HEAP_MMAP_THRESHOLD_BYTES`).
 fn fix_mmap_threshold() {
     // SAFETY: `mallopt` takes two integers and only sets a parameter of the allocator, under the allocator's own lock.
     unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, crate::constants::HEAP_MMAP_THRESHOLD_BYTES) };
@@ -83,7 +76,6 @@ fn keep_gtk_off_opengl() {
 pub fn install() {
     fix_mmap_threshold();
     keep_gtk_off_opengl();
-    ks_config::memory_release::set_trim_hook(trim_heap);
     logsetup::set_local_clock(local_time);
     logsetup::set_platform_description(&platform_description());
 }
@@ -106,13 +98,6 @@ pub fn signal_waiter() -> impl Fn(Duration) -> bool {
         let signal = unsafe { libc::sigtimedwait(&raw const set, std::ptr::null_mut(), &raw const limit) };
         signal > 0
     }
-}
-
-/// The engine without a window, until SIGTERM or SIGINT.
-#[must_use]
-pub fn run_headless(no_engine: bool) -> i32 {
-    let waiter = signal_waiter();
-    crate::linux_app::run_headless_with(&waiter, no_engine)
 }
 
 #[cfg(test)]

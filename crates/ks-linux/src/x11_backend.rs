@@ -1017,7 +1017,8 @@ impl InputBackend for X11Backend {
         let mut codes: Vec<String> = Vec::new();
         for g in 0..self.shared.group_count {
             let ks = api.keysym(s_keycode, g.low::<u8>(), 0);
-            let ch = keysym_to_utf32(ks).and_then(char::from_u32);
+            let cp = keysym_to_utf32(ks);
+            let ch = (cp != 0).then(|| char::from_u32(cp)).flatten();
             let code = match ch {
                 Some('і' | 'І') => "ua",
                 Some(c) if c.is_ascii_alphabetic() => "us",
