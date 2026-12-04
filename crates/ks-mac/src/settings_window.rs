@@ -674,14 +674,19 @@ pub fn show(services: &Arc<Services>) {
             // Updates, checked only on demand.
             y = section_title(root, y, s.updates_label);
             let card_top = y;
-            let card_height = 108.0;
+            let card_height = 124.0;
             add(root, make_card(rect(PAD, card_top, CARD_WIDTH, card_height), label_tint(CARD_FILL), label_tint(CARD_EDGE), 12.0));
-            let update_status_label = make_label(rect(inner_x, card_top + 12.0, inner_width, 18.0), s.update_idle, 13.0, WEIGHT_MEDIUM, None);
+            // Two lines, for an error to be read; the whole of a longer one in its tooltip, and selectable to be copied.
+            let update_status_label = make_wrapping_label(rect(inner_x, card_top + 10.0, inner_width, 34.0), s.update_idle, 13.0, None);
+            let _: () = msg_send![update_status_label, setFont: font(13.0, WEIGHT_MEDIUM)];
+            let _: () = msg_send![update_status_label, setSelectable: true];
+            let status_cell: Id = msg_send![update_status_label, cell];
+            let _: () = msg_send![status_cell, setTruncatesLastVisibleLine: true];
             add(root, update_status_label);
-            add(root, make_wrapping_label(rect(inner_x, card_top + 32.0, inner_width, 30.0), s.updates_privacy_note, 11.0, Some(secondary_color())));
-            let update_check_btn = make_button(rect(inner_x - 6.0, card_top + 68.0, 210.0, 28.0), s.check_updates_button, TAG_CHECK_UPDATES, target);
+            add(root, make_wrapping_label(rect(inner_x, card_top + 48.0, inner_width, 30.0), s.updates_privacy_note, 11.0, Some(secondary_color())));
+            let update_check_btn = make_button(rect(inner_x - 6.0, card_top + 84.0, 210.0, 28.0), s.check_updates_button, TAG_CHECK_UPDATES, target);
             add(root, update_check_btn);
-            let update_install_btn = make_button(rect(inner_x + 206.0, card_top + 68.0, 216.0, 28.0), s.install_update_button, TAG_INSTALL_UPDATE, target);
+            let update_install_btn = make_button(rect(inner_x + 206.0, card_top + 84.0, 216.0, 28.0), s.install_update_button, TAG_INSTALL_UPDATE, target);
             let _: () = msg_send![update_install_btn, setBezelColor: srgb(VIOLET)];
             let _: () = msg_send![update_install_btn, setHidden: true];
             add(root, update_install_btn);
@@ -797,6 +802,7 @@ impl Ui {
         // SAFETY: updates update controls on main thread.
         unsafe {
             let _: () = msg_send![self.update_status_label, setStringValue: string(&view.status_text)];
+            let _: () = msg_send![self.update_status_label, setToolTip: string(&view.status_text)];
             let _: () = msg_send![self.update_check_btn, setEnabled: view.check_enabled];
             let _: () = msg_send![self.update_install_btn, setHidden: !view.show_install];
             let _: () = msg_send![self.update_install_btn, setEnabled: view.install_enabled];

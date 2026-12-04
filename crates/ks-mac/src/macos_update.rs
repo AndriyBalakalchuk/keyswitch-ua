@@ -310,8 +310,9 @@ fn unpack_and_check(commands: &dyn Commands, archive: &Path, prepared: &Prepared
     check_bundle(commands, &prepared.new_bundle, &prepared.requirement, &prepared.version)?;
     // An archive for another processor, or a program that cannot load, stops here while the old version still runs.
     let started = commands.run(&path_text(&prepared.new_bundle.join(BUNDLE_EXECUTABLE)), &texts(&["--version"])).map_err(io_failed)?;
-    if !started.success || started.stdout.trim() != format!("KeySwitch {}", prepared.version) {
-        return Err(failed(NOT_STARTED));
+    // The answer of `--version` on every platform (macos_app, windows_app, linux_app).
+    if !started.success || started.stdout.trim() != format!("KeySwitch UA {}", prepared.version) {
+        return Err(failed(format!("{NOT_STARTED} («{}»)", started.stdout.trim())));
     }
     Ok(())
 }

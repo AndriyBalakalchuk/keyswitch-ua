@@ -171,7 +171,7 @@ fn system(
         KILL_TOOL if matches!(arguments[0].as_str(), "-0") => answer(alive(arguments[1].parse().unwrap()), ""),
         ID_TOOL => answer(true, "someone\n"),
         OPEN_TOOL | KILL_TOOL | OSASCRIPT_TOOL => answer(true, ""),
-        program if program.ends_with(BUNDLE_EXECUTABLE) => answer(true, "KeySwitch 2.0.0\n"),
+        program if program.ends_with(BUNDLE_EXECUTABLE) => answer(true, "KeySwitch UA 2.0.0\n"),
         _ => answer(false, ""),
     }
 }
@@ -352,7 +352,7 @@ fn every_failed_check_leaves_nothing_behind() {
             ("empty", DITTO_TOOL) => answer(true, ""),
             ("signature", CODESIGN_TOOL) if arguments[0] == "--verify" => answer(false, ""),
             ("start", program) if program.ends_with(BUNDLE_EXECUTABLE) => answer(false, ""),
-            ("version", program) if program.ends_with(BUNDLE_EXECUTABLE) => answer(true, "KeySwitch 1.0.0\n"),
+            ("version", program) if program.ends_with(BUNDLE_EXECUTABLE) => answer(true, "KeySwitch UA 1.0.0\n"),
             ("silent", program) if program.ends_with(BUNDLE_EXECUTABLE) => Err(io::Error::other("no program")),
             _ => good(program, arguments),
         })

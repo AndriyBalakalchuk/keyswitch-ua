@@ -113,6 +113,7 @@ unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: CFRef) -> bool;
     fn LSOpenCFURLRef(url: CFRef, launched: *mut CFRef) -> i32;
     fn AXUIElementCreateSystemWide() -> CFRef;
+    fn AXUIElementCreateApplication(process: i32) -> CFRef;
     fn AXUIElementCopyAttributeValue(element: CFRef, name: CFRef, value: *mut CFRef) -> i32;
     fn AXValueGetValue(value: CFRef, kind: u32, output: *mut c_void) -> bool;
     fn AXUIElementSetAttributeValue(element: CFRef, name: CFRef, value: CFRef) -> i32;
@@ -742,6 +743,13 @@ impl MacPasteboardAPI for NativeMacAPI {
     }
 }
 
+/// The programs already asked to build their accessibility tree, by process. Kept short: a process number seen long ago
+/// may belong to another program by now, which is asked once more at worst.
+static WOKEN_PROCESSES: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+const WOKEN_PROCESSES_LIMIT: usize = 64;
+/// How long a program that has just agreed to build its tree is given before its focused field is asked for.
+const ACCESSIBILITY_WAKE_SECONDS: f64 = 0.3;
+
 /// The accessibility tree, for reading what stands before the caret. Attribute names are turned into CoreFoundation strings
 /// once and kept: a read happens on every word the user finishes.
 pub struct NativeAccessibility {
@@ -785,10 +793,52 @@ impl NativeAccessibility {
         let status = unsafe { AXUIElementCopyAttributeValue(element.pointer::<c_void>(), key, &raw mut value) };
         if status == AX_SUCCESS { value } else { std::ptr::null() }
     }
+
+    /// Ask the program in front to build its accessibility tree, once per process; true if it agreed just now.
+    ///
+    /// Chromium browsers (Chrome, Edge, Brave) and Electron programs build the tree only for an assistive program that
+    /// asks: until then the field of a web page is missing from it, and a selection there cannot be read (Edge, 5.12.2026).
+    /// `AXManualAccessibility` asks without the side effects of `AXEnhancedUserInterface`, which stops window animations;
+    /// other programs answer it with an error and change nothing.
+    fn wake_front_application(&self) -> bool {
+        let (process, _) = frontmost_application();
+        if process <= 0 {
+            return false;
+        }
+        {
+            let mut woken = locked(&WOKEN_PROCESSES);
+            if woken.contains(&process) {
+                return false;
+            }
+            if woken.len() >= WOKEN_PROCESSES_LIMIT {
+                woken.clear();
+            }
+            woken.push(process);
+        }
+        let key = self.name("AXManualAccessibility");
+        if key.is_null() {
+            return false;
+        }
+        // SAFETY: the application element is created and released here; the value is a shared constant.
+        let status = unsafe {
+            let application = AXUIElementCreateApplication(process);
+            if application.is_null() {
+                return false;
+            }
+            let status = AXUIElementSetAttributeValue(application, key, kCFBooleanTrue);
+            CFRelease(application);
+            status
+        };
+        status == AX_SUCCESS
+    }
 }
 
 impl AccessibilityAPI for NativeAccessibility {
     fn focused_element(&self) -> usize {
+        if self.wake_front_application() {
+            // The tree is built in the background of the program that agreed to build it.
+            std::thread::sleep(std::time::Duration::from_secs_f64(ACCESSIBILITY_WAKE_SECONDS));
+        }
         self.attribute(self.system, "AXFocusedUIElement").to::<usize>()
     }
 
