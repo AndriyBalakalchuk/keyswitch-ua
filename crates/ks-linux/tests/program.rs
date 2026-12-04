@@ -28,6 +28,9 @@ fn program(folder: &Folder, arguments: &[&str]) -> Command {
         .env("KEYSWITCH_DATA_DIR", folder.0.join("data"))
         .env("KEYSWITCH_CONFIG_DIR", folder.0.join("config"))
         .env("XDG_RUNTIME_DIR", &folder.0)
+        // A folder with no models, so that a machine with KeySwitch installed runs these the way a bare one does: the
+        // program would otherwise read the installed models from /usr/lib/keyswitch.
+        .env("KEYSWITCH_RESOURCES", folder.0.join("resources"))
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("XDG_SESSION_TYPE")

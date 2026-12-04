@@ -120,8 +120,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         const CHILD: &str = "KS_SYSTEM_CHILD";
         if let Some(found) = std::env::var_os(CHILD) {
-            // A folder of that name and a file that cannot run are passed over.
-            assert_eq!(launcher_command(), Path::new(&found).join("keyswitch").to_string_lossy());
+            // A folder of that name and a file that cannot run are passed over; with no program left on the path, the
+            // command is this program itself, whether or not this machine has KeySwitch installed.
+            let expected = if found.is_empty() { std::env::current_exe().unwrap() } else { Path::new(&found).join("keyswitch") };
+            assert_eq!(launcher_command(), shell_quote(&expected.to_string_lossy()));
             assert!(autostart_path().starts_with("/home/nobody/.config"));
             return;
         }
@@ -133,21 +135,24 @@ mod tests {
         std::fs::create_dir_all(&program).unwrap();
         std::fs::write(program.join("keyswitch"), "").unwrap();
         std::fs::set_permissions(program.join("keyswitch"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "system::tests::the_program_is_found_on_the_path_and_the_settings_in_the_home_folder"])
-            .env(CHILD, &program)
-            .env("PATH", format!("{}::{}:{}", folder.display(), plain.display(), program.display()))
-            .env("HOME", "/home/nobody")
-            .env_remove("XDG_CONFIG_HOME")
-            .status()
-            .unwrap();
+        let child = |expected: &Path, path: String| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "system::tests::the_program_is_found_on_the_path_and_the_settings_in_the_home_folder"])
+                .env(CHILD, expected)
+                .env("PATH", path)
+                .env("HOME", "/home/nobody")
+                .env_remove("XDG_CONFIG_HOME")
+                .status()
+                .unwrap()
+        };
+        let found = child(&program, format!("{}::{}:{}", folder.display(), plain.display(), program.display()));
+        let not_found = child(Path::new(""), format!("{}:{}", folder.display(), plain.display()));
         std::fs::remove_dir_all(&root).unwrap();
-        assert!(status.success());
+        assert!(found.success() && not_found.success());
     }
 
     #[test]
     fn the_launcher_is_found_on_the_path_or_is_this_program() {
-        assert!(!launcher_command().is_empty());
         assert!(find_in_path("no-such-program-at-all").is_none());
         assert!(find_in_path("sh").is_some());
         let unreadable = temporary("unreadable");
