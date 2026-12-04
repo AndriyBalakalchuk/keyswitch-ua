@@ -46,6 +46,10 @@ Prebuilt packages are published on [GitHub Releases](https://github.com/AndriyBa
 | **Windows** (10/11 x64, ARM64) | `KeySwitch-Setup-<ver>-<arch>.exe` or `KeySwitch-<ver>-windows-<arch>.zip` | Run the installer or unpack the portable archive. |
 | **Linux** (Ubuntu 24.04+ / Debian, X11 & Wayland) | `keyswitch_<ver>_amd64.deb` | Install with `sudo apt install ./keyswitch_<ver>_amd64.deb`. |
 
+### First launch on macOS
+
+Builds are signed with the project's own certificate, not an Apple Developer ID, so macOS asks for confirmation on the first launch: open `KeySwitch.app` with **Open** from its context menu (or *System Settings → Privacy & Security → Open Anyway*). Then grant **Accessibility** access — updates are signed with the same certificate, so the permission survives updates.
+
 ### Linux Wayland Notes
 
 - On **X11**, switching works immediately out of the box.
@@ -108,6 +112,32 @@ Install GTK4 / Libadwaita development libraries (`build-essential`, `libgtk-4-de
 ```bash
 cargo clippy -p ks-cast -p ks-backend -p ks-text -p ks-config -p ks-engine -p ks-updates -p ks-ui --all-targets
 cargo test -p ks-cast -p ks-backend -p ks-text -p ks-config -p ks-engine -p ks-updates -p ks-ui
+```
+
+---
+
+## Releases & CI
+
+Every push to `main` is a new version for every platform. The [`ci.yml`](.github/workflows/ci.yml) workflow numbers the build `MAJOR.MINOR.<run number>` (`MAJOR.MINOR` from `Cargo.toml`, plus the repository variable `BUILD_OFFSET`, 0 by default), builds macOS (arm64 & x86_64), Windows (x64 & arm64) and Linux (.deb), and publishes release `v<version>` with `SHA256SUMS`, where the built-in update check finds it. Pull requests are built and tested only.
+
+### macOS signing (keeps permissions across updates)
+
+macOS ties the Accessibility permission to the app's signature. To give every version the same one, create a certificate once and add it to the repository secrets:
+
+```bash
+./packaging/macos-signing-certificate.sh          # writes ~/KeySwitchUA-signing
+gh secret set MACOS_CERTIFICATE_P12 -R AndriyBalakalchuk/keyswitch-ua < ~/KeySwitchUA-signing/KeySwitchUA-signing.p12.base64
+gh secret set MACOS_CERTIFICATE_PASSWORD -R AndriyBalakalchuk/keyswitch-ua < ~/KeySwitchUA-signing/password.txt
+```
+
+Keep the `.p12` and its password safe and never commit them: a new certificate means one more permission prompt on every Mac. Without the secrets, builds are signed ad hoc with a requirement on the bundle identifier `io.github.andriybalakalchuk.KeySwitchUA` only. A Developer ID `.p12` goes into the same secrets; with the `MACOS_NOTARY_*` secrets the builds are notarized too.
+
+### Icons
+
+The app icon is [`resources/keyswitch.svg`](resources/keyswitch.svg), the macOS menu bar icon [`resources/keyswitch-tray.svg`](resources/keyswitch-tray.svg). After changing an SVG, regenerate the `.icns`, `.ico` and tray PNG (on macOS):
+
+```bash
+./packaging/icons/make-icons.sh
 ```
 
 ---

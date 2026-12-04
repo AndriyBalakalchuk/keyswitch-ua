@@ -46,6 +46,10 @@
 | **Windows** (10/11 x64, ARM64) | `KeySwitch-Setup-<ver>-<arch>.exe` або `KeySwitch-<ver>-windows-<arch>.zip` | Запустіть інсталятор або розпакуйте портативний архів. |
 | **Linux** (Ubuntu 24.04+ / Debian, X11 та Wayland) | `keyswitch_<ver>_amd64.deb` | Встановіть через `sudo apt install ./keyswitch_<ver>_amd64.deb`. |
 
+### Перший запуск на macOS
+
+Збірки підписані власним сертифікатом проєкту, а не Apple Developer ID, тож під час першого запуску macOS попросить підтвердження: відкрийте `KeySwitch.app` через контекстне меню **Відкрити** (або *Системні параметри → Приватність і безпека → Все одно відкрити*). Далі надайте дозвіл **Доступність (Accessibility)** — оновлення підписані тим самим сертифікатом, тому дозвіл після оновлення не злітає.
+
 ### Особливості Linux (Wayland)
 
 - На **X11** перемикання працює одразу після встановлення.
@@ -108,6 +112,32 @@ cargo build --release -p ks-win
 ```bash
 cargo clippy -p ks-cast -p ks-backend -p ks-text -p ks-config -p ks-engine -p ks-updates -p ks-ui --all-targets
 cargo test -p ks-cast -p ks-backend -p ks-text -p ks-config -p ks-engine -p ks-updates -p ks-ui
+```
+
+---
+
+## Випуски та CI
+
+Кожен push у `main` — це нова версія для всіх платформ. Workflow [`ci.yml`](.github/workflows/ci.yml) нумерує збірку як `MAJOR.MINOR.<номер запуску>` (`MAJOR.MINOR` — з `Cargo.toml`, до номера додається змінна репозиторію `BUILD_OFFSET`, за замовчуванням 0), збирає macOS (arm64 і x86_64), Windows (x64 і arm64) та Linux (.deb), а потім публікує реліз `v<версія>` з `SHA256SUMS`. Його знаходить вбудована перевірка оновлень. Pull request лише збирається й тестується.
+
+### Підпис macOS (щоб дозволи не злітали після оновлення)
+
+macOS прив'язує дозвіл «Доступність» до підпису програми. Щоб кожна нова версія мала той самий підпис, один раз створіть сертифікат і додайте його в секрети репозиторію:
+
+```bash
+./packaging/macos-signing-certificate.sh          # створить ~/KeySwitchUA-signing
+gh secret set MACOS_CERTIFICATE_P12 -R AndriyBalakalchuk/keyswitch-ua < ~/KeySwitchUA-signing/KeySwitchUA-signing.p12.base64
+gh secret set MACOS_CERTIFICATE_PASSWORD -R AndriyBalakalchuk/keyswitch-ua < ~/KeySwitchUA-signing/password.txt
+```
+
+Збережіть `.p12` і пароль (наприклад, у менеджері паролів) і не комітьте їх: новий сертифікат означає ще один запит дозволу на кожному Mac. Без секретів збірки підписуються ad hoc з вимогою лише за ідентифікатором `io.github.andriybalakalchuk.KeySwitchUA`. Якщо є Apple Developer ID, його `.p12` кладеться в ті самі секрети, а з ключем `MACOS_NOTARY_*` збірки ще й нотаризуються.
+
+### Іконки
+
+Іконка програми — [`resources/keyswitch.svg`](resources/keyswitch.svg), іконка рядка меню macOS — [`resources/keyswitch-tray.svg`](resources/keyswitch-tray.svg). Після зміни SVG перегенеруйте `.icns`, `.ico` і PNG трею (на macOS):
+
+```bash
+./packaging/icons/make-icons.sh
 ```
 
 ---

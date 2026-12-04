@@ -15,6 +15,7 @@ mod native {
     use objc2::{class, msg_send, sel};
 
     use crate::macos_objc::{Id, string};
+    use crate::settings_window::Size;
 
     const VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
     const ACTIVATION_POLICY_ACCESSORY: isize = 1;
@@ -23,6 +24,11 @@ mod native {
     // NSEventMaskLeftMouseUp (1 << 2) | NSEventMaskRightMouseUp (1 << 4)
     const CLICK_MASK: usize = (1 << 2) | (1 << 4);
     const EVENT_TYPE_RIGHT_MOUSE_UP: usize = 4;
+    const IMAGE_LEFT: usize = 2;
+    /// The menu bar icon: 18 points, drawn at 36 pixels for Retina screens. A template image: macOS tints it to match a
+    /// light or dark menu bar. `packaging/icons/make-icons.sh` draws it from `resources/keyswitch-tray.svg`.
+    const TRAY_ICON_PNG: &[u8] = include_bytes!("../resources/tray@2x.png");
+    const TRAY_ICON_POINTS: f64 = 18.0;
 
     type Handler = Arc<dyn Fn(TrayAction) + Send + Sync>;
 
@@ -141,6 +147,22 @@ mod native {
         guard.entries = entries;
     }
 
+    /// The menu bar icon as an `NSImage`, or null when AppKit cannot read it (the item then shows the layout code alone).
+    fn tray_icon() -> Id {
+        // SAFETY: NSData copies the bytes; the image is configured before AppKit sees it, on the main thread.
+        unsafe {
+            let data: Id = msg_send![class!(NSData), dataWithBytes: TRAY_ICON_PNG.as_ptr().cast::<c_void>(), length: TRAY_ICON_PNG.len()];
+            let allocated: Id = msg_send![class!(NSImage), alloc];
+            let image: Id = msg_send![allocated, initWithData: data];
+            if image.is_null() {
+                return image;
+            }
+            let _: () = msg_send![image, setSize: Size { width: TRAY_ICON_POINTS, height: TRAY_ICON_POINTS }];
+            let _: () = msg_send![image, setTemplate: true];
+            image
+        }
+    }
+
     pub struct StatusItem;
 
     impl StatusItem {
@@ -184,6 +206,13 @@ mod native {
                         let _: () = msg_send![button, setTarget: target];
                         let _: () = msg_send![button, setAction: sel!(keySwitchStatusClicked:)];
                         let _: isize = msg_send![button, sendActionOn: CLICK_MASK];
+                        let icon = tray_icon();
+                        if !icon.is_null() {
+                            let _: () = msg_send![button, setImage: icon];
+                            let _: () = msg_send![button, setImagePosition: IMAGE_LEFT];
+                            let _: () = msg_send![icon, release];
+                        }
+                        let _: () = msg_send![button, setToolTip: string("KeySwitch UA")];
                     }
                     let mut guard = locked();
                     guard.item = item.to::<usize>();
@@ -234,5 +263,4 @@ mod native {
         }
     }
 
-    const _: *const c_void = std::ptr::null();
 }

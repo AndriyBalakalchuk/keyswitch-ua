@@ -77,6 +77,11 @@ pub struct UiStrings {
     pub hotkey_err_modifier_only: &'static str,
     pub hotkey_err_needs_modifier: &'static str,
     pub saved_status: &'static str,
+    pub section_general: &'static str,
+    pub status_caption: &'static str,
+    pub status_on: &'static str,
+    pub status_off: &'static str,
+    pub status_waiting: &'static str,
 }
 
 const UK: UiStrings = UiStrings {
@@ -126,6 +131,11 @@ const UK: UiStrings = UiStrings {
     hotkey_err_modifier_only: "Додайте основну клавішу до модифікатора",
     hotkey_err_needs_modifier: "Звичайну літеру потрібно поєднати з Ctrl, Alt або Cmd",
     saved_status: "Збережено",
+    section_general: "Основне",
+    status_caption: "Поточна розкладка",
+    status_on: "Працює",
+    status_off: "Призупинено",
+    status_waiting: "Немає доступу",
 };
 
 const EN: UiStrings = UiStrings {
@@ -175,6 +185,11 @@ const EN: UiStrings = UiStrings {
     hotkey_err_modifier_only: "Add a main key to the modifier",
     hotkey_err_needs_modifier: "Combine a regular letter with Ctrl, Alt, or Cmd",
     saved_status: "Saved",
+    section_general: "General",
+    status_caption: "Current layout",
+    status_on: "Active",
+    status_off: "Paused",
+    status_waiting: "No access yet",
 };
 
 #[must_use]

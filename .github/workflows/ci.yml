@@ -1,9 +1,11 @@
 name: CI and Release
 
+# Every push to main is a new version for every platform: the version job numbers it, the build jobs build it with that
+# number, and the publish job releases it on GitHub, where the apps' own update check finds it. Pull requests are
+# built and tested only.
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -11,10 +13,44 @@ on:
 permissions:
   contents: read
 
+# Releases follow each other in the order of the pushes; a newer push to a pull request replaces the running check.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: never
 
 jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+      # MAJOR.MINOR come from Cargo.toml; PATCH is the number of this run (plus the repository variable BUILD_OFFSET,
+      # 0 by default), so each push to main gets a higher version than the last. Other events build the version in
+      # Cargo.toml and release nothing.
+      - name: Number this build
+        id: version
+        env:
+          BUILD_OFFSET: ${{ vars.BUILD_OFFSET }}
+        run: |
+          base="$(sed -nE 's/^version = "([0-9]+\.[0-9]+)\.[0-9]+"/\1/p' Cargo.toml | head -n 1)"
+          test -n "$base"
+          if [[ "$GITHUB_REF" == "refs/heads/main" && "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
+            version="$base.$(( GITHUB_RUN_NUMBER + ${BUILD_OFFSET:-0} ))"
+            release=true
+          else
+            version="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+            release=false
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "### KeySwitch UA $version (release: $release)" >> "$GITHUB_STEP_SUMMARY"
+
   tests:
     name: Core tests & cross-target clippy
     runs-on: ubuntu-24.04
@@ -38,10 +74,13 @@ jobs:
 
   linux:
     name: Linux (.deb) & GTK4 tests
+    needs: version
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+      - name: Set version ${{ needs.version.outputs.version }}
+        run: packaging/set-version.sh "${{ needs.version.outputs.version }}"
       - name: Install Rust toolchain & GTK4/Adwaita dev packages
         run: |
           packaging/toolchain.sh clippy
@@ -72,6 +111,7 @@ jobs:
 
   windows:
     name: Windows (${{ matrix.architecture }})
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -84,6 +124,9 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
+      - name: Set version ${{ needs.version.outputs.version }}
+        shell: bash
+        run: packaging/set-version.sh "${{ needs.version.outputs.version }}"
       - name: Install Rust toolchain
         shell: bash
         run: packaging/toolchain.sh
@@ -114,9 +157,12 @@ jobs:
 
   macos:
     name: macOS (x86_64 & arm64)
+    needs: version
     runs-on: macos-15-intel
     timeout-minutes: 30
     env:
+      # The signing certificate: the self-signed one from packaging/macos-signing-certificate.sh, or a Developer ID.
+      # Signed with it, every update keeps the Accessibility permission. Without it the bundles are signed ad hoc.
       SIGNING_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12 }}
       SIGNING_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
       NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
@@ -124,45 +170,61 @@ jobs:
       NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
     steps:
       - uses: actions/checkout@v7
+      - name: Set version ${{ needs.version.outputs.version }}
+        run: packaging/set-version.sh "${{ needs.version.outputs.version }}"
       - name: Install Rust toolchain (x86_64 + arm64 targets)
         run: packaging/toolchain.sh clippy x86_64-apple-darwin aarch64-apple-darwin
       - name: Clippy & test macOS crate
         run: |
           cargo clippy -p ks-mac --all-targets
           cargo test -p ks-mac
-      - name: Import Developer ID signing identity (if configured)
+      - name: Import signing certificate (if configured)
         if: ${{ env.SIGNING_CERTIFICATE != '' }}
         run: |
+          keychain="$RUNNER_TEMP/build.keychain-db"
           keychain_password="$(openssl rand -base64 24)"
           printf '%s' "$SIGNING_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/identity.p12"
-          security create-keychain -p "$keychain_password" build.keychain
-          security set-keychain-settings -lut 3600 build.keychain
-          security unlock-keychain -p "$keychain_password" build.keychain
-          security import "$RUNNER_TEMP/identity.p12" -k build.keychain -P "$SIGNING_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" build.keychain >/dev/null
-          security list-keychains -d user -s build.keychain $(security list-keychains -d user | tr -d '" ')
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/identity.p12" -k "$keychain" -P "$SIGNING_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+          # The search list is a list of words on purpose.
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '" ')
           rm -f "$RUNNER_TEMP/identity.p12"
-          identity="$(security find-identity -v -p codesigning build.keychain | sed -nE 's/.*"(Developer ID Application: .*)"/\1/p' | head -n 1)"
+          # A Developer ID is preferred; otherwise the first identity, the self-signed "KeySwitch UA Signing".
+          identities="$(security find-identity -p codesigning "$keychain")"
+          identity="$(printf '%s\n' "$identities" | sed -nE 's/.*"(Developer ID Application: [^"]*)".*/\1/p' | head -n 1)"
+          [[ -n "$identity" ]] || identity="$(printf '%s\n' "$identities" | sed -nE 's/^ *[0-9]+\) [0-9A-F]+ "([^"]*)".*/\1/p' | head -n 1)"
           test -n "$identity"
+          echo "Signing identity: $identity"
           echo "KEYSWITCH_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
-          echo "KEYSWITCH_SIGN_KEYCHAIN=build.keychain" >> "$GITHUB_ENV"
+          echo "KEYSWITCH_SIGN_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
       - name: Build macOS bundles (x86_64 & arm64)
         run: |
           packaging/build-rust-macos.sh dist x86_64
           packaging/build-rust-macos.sh dist arm64
       - name: Smoke-test x86_64 bundle & verify arm64 Mach-O slice
         run: |
-          dist/macos-native-x86_64/KeySwitch.app/Contents/MacOS/KeySwitch --version
+          app=dist/macos-native-x86_64/KeySwitch.app
+          $app/Contents/MacOS/KeySwitch --version
           set +e
-          dist/macos-native-x86_64/KeySwitch.app/Contents/MacOS/KeySwitch --diagnose > diag.json
+          $app/Contents/MacOS/KeySwitch --diagnose > diag.json
           code=$?
           set -e
           cat diag.json
           test "$code" -eq 0 -o "$code" -eq 1
           jq -e '.session_type == "quartz"' diag.json
+          # The program reaches AppKit at run time only: it must be linked, or it stops at start.
+          otool -L $app/Contents/MacOS/KeySwitch | grep -q AppKit.framework
+          test -f $app/Contents/Resources/AppIcon.icns
           lipo -archs dist/macos-native-arm64/KeySwitch.app/Contents/MacOS/KeySwitch | grep -qx arm64
-      - name: Notarize bundles (if configured)
-        if: ${{ env.KEYSWITCH_SIGN_IDENTITY != '' && env.NOTARY_KEY != '' }}
+          for arch in x86_64 arm64; do
+            codesign -d -r- "dist/macos-native-$arch/KeySwitch.app" 2>&1 | grep '^designated =>'
+          done
+      - name: Notarize bundles (Developer ID only)
+        if: ${{ startsWith(env.KEYSWITCH_SIGN_IDENTITY, 'Developer ID Application:') && env.NOTARY_KEY != '' }}
         run: |
           key="$RUNNER_TEMP/notary-key.p8"
           trap 'rm -f "$key"' EXIT
@@ -188,8 +250,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [tests, linux, windows, macos]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, tests, linux, windows, macos]
+    if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -200,18 +262,21 @@ jobs:
           pattern: keyswitch-release-*
           path: assets
           merge-multiple: true
-      - name: Create GitHub Release with SHA256SUMS
+      - name: Create GitHub Release v${{ needs.version.outputs.version }} with SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
+          tag="v$VERSION"
           (cd assets && sha256sum -- * > SHA256SUMS)
-          flags=()
-          case "$GITHUB_REF_NAME" in
-            *-*) flags+=(--prerelease --latest=false) ;;
-            *) flags+=(--latest) ;;
-          esac
-          gh release create "$GITHUB_REF_NAME" assets/* \
-            --verify-tag \
-            --title "KeySwitch UA ${GITHUB_REF_NAME#v}" \
-            --generate-notes \
-            "${flags[@]}"
+          ls -l assets
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # A re-run of the same push: the release is there, its files are replaced.
+            gh release upload "$tag" assets/* --clobber
+          else
+            gh release create "$tag" assets/* \
+              --target "$GITHUB_SHA" \
+              --title "KeySwitch UA $VERSION" \
+              --generate-notes \
+              --latest
+          fi

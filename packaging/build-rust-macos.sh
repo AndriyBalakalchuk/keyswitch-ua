@@ -43,6 +43,7 @@ mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/resources" "$bundl
 cp "$project_dir/target/$rust_target/release/$app_name" "$bundle/Contents/MacOS/$app_name"
 strip -x "$bundle/Contents/MacOS/$app_name"
 cp "$project_dir"/resources/keyswitch*.svg "$bundle/Contents/Resources/resources/"
+cp "$project_dir/packaging/macos/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
 cp "$project_dir/LICENSE" "$bundle/Contents/Resources/licenses/LICENSE.KeySwitch.txt"
 if [[ -f "$project_dir/packaging/third-party-licenses/macos.txt" ]]; then
     cp "$project_dir/packaging/third-party-licenses/macos.txt" "$bundle/Contents/Resources/licenses/third-party-rust.txt"
@@ -55,6 +56,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <dict>
     <key>CFBundleDisplayName</key><string>$display_name</string>
     <key>CFBundleExecutable</key><string>$app_name</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIdentifier</key><string>$bundle_identifier</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>$display_name</string>
@@ -65,6 +67,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
     <key>LSMultipleInstancesProhibited</key><true/>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSHumanReadableCopyright</key><string>GNU GPL-3.0-or-later</string>
 </dict>
 </plist>
 PLIST
@@ -76,14 +79,26 @@ if [[ "$(printf '%s\n%s\n' "$built_for" "$minimum_macos" | sort -V | tail -n 1)"
     exit 1
 fi
 
+# Signing. macOS keeps the Accessibility permission for the designated requirement of the program, so every build must
+# carry the same one, or each update asks for the permission again:
+#   - with an identity (KEYSWITCH_SIGN_IDENTITY: a Developer ID or the self-signed "KeySwitch UA Signing" certificate,
+#     see packaging/macos-signing-certificate.sh), the requirement names the bundle identifier and the certificate;
+#   - without one, the bundle is signed ad hoc with a requirement that names the bundle identifier only. An ad hoc
+#     signature with no requirement of its own would be bound to the hash of this very build.
 if [[ -n "$sign_identity" ]]; then
     keychain_arguments=()
     [[ -n "$sign_keychain" ]] && keychain_arguments+=(--keychain "$sign_keychain")
-    run_signing codesign --force --options runtime --timestamp \
+    timestamp_arguments=(--timestamp=none)
+    # Only Apple's certificates get a secure timestamp, and notarization needs one.
+    [[ "$sign_identity" == "Developer ID Application:"* ]] && timestamp_arguments=(--timestamp)
+    run_signing codesign --force --options runtime "${timestamp_arguments[@]}" \
         ${keychain_arguments[@]+"${keychain_arguments[@]}"} \
         --sign "$sign_identity" "$bundle"
-    codesign --verify --strict --deep --verbose=2 "$bundle"
+else
+    codesign --force --sign - -r="designated => identifier \"$bundle_identifier\"" "$bundle"
 fi
+codesign --verify --strict --deep --verbose=2 "$bundle"
+codesign -d -r- "$bundle" 2>&1 | sed -n 's/^designated => /Requirement: /p'
 
 archive="$output_dir/${app_name}-${version}-macos-${architecture}.zip"
 rm -f "$archive"
@@ -92,7 +107,7 @@ ditto -c -k --keepParent "$bundle" "$archive"
 printf '\nBundle:  %s (%s)\n' "$bundle" "$(du -sh "$bundle" | cut -f1)"
 printf 'Archive: %s (%s, %s)\n' "$archive" "$architecture" "$(du -h "$archive" | cut -f1)"
 if [[ -n "$sign_identity" ]]; then
-    printf 'Signed:  %s\n' "$(codesign -dv "$bundle" 2>&1 | sed -n 's/^Identifier=//p')"
+    printf 'Signed:  %s with %s\n' "$(codesign -dv "$bundle" 2>&1 | sed -n 's/^Identifier=//p')" "$sign_identity"
 else
-    printf 'Signed:  no identity given, the bundle is unsigned\n'
+    printf 'Signed:  ad hoc (no KEYSWITCH_SIGN_IDENTITY); the requirement names the bundle identifier only\n'
 fi
