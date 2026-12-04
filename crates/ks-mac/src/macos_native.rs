@@ -58,6 +58,22 @@ unsafe extern "C" {
 
 type TapCallback = extern "C" fn(CFRef, u32, *mut c_void, *mut c_void) -> *mut c_void;
 
+/// `CGEventTapInformation`, laid out as CoreGraphics fills it.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct EventTapInformation {
+    _identifier: u32,
+    _place: u32,
+    options: u32,
+    events_of_interest: u64,
+    tapping_process: i32,
+    _process_being_tapped: i32,
+    _enabled: bool,
+    _min_latency: f32,
+    _average_latency: f32,
+    _max_latency: f32,
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventTapCreate(tap: u32, place: u32, options: u32, mask: u64, callback: TapCallback, info: *mut c_void) -> CFRef;
@@ -71,6 +87,9 @@ unsafe extern "C" {
     fn CGEventCreateKeyboardEvent(source: CFRef, keycode: u16, down: bool) -> CFRef;
     fn CGEventPost(tap: u32, event: CFRef);
     fn CGWindowListCopyWindowInfo(option: u32, window: u32) -> CFRef;
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
+    fn CGGetEventTapList(capacity: u32, list: *mut EventTapInformation, count: *mut u32) -> i32;
     static kCGWindowNumber: CFRef;
     static kCGWindowLayer: CFRef;
     static kCGWindowOwnerPID: CFRef;
@@ -113,6 +132,38 @@ unsafe extern "C" {
 /// The pane of System Settings that holds the switch `KeySwitch` needs. macOS has no call that grants the permission; the
 /// most a program may do is ask, and then take the user to the place where the answer is given.
 const ACCESSIBILITY_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+/// The pane of the second switch: Input Monitoring, without which macOS keeps typed keys from the tap.
+const INPUT_MONITORING_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
+
+const LOGGER: &str = "keyswitch.macos";
+
+/// Whether the tap this process made still gets key presses.
+///
+/// macOS takes key-down and key-up out of a tap whose program may not watch the keyboard, and tells it nowhere but in the
+/// list of taps: the tap is made and enabled, Shift still arrives as a flags change, and typed letters never do. Seen on
+/// macOS 27 with Accessibility granted (5.12.2026): the tap's mask in that list had lost both. None where the list holds
+/// no tap of this process.
+fn tap_hears_keys() -> Option<bool> {
+    let keys = (1u64 << EVENT_KEY_DOWN) | (1u64 << EVENT_KEY_UP);
+    // SAFETY: the first call only counts the taps; the second fills a buffer of that many entries and says how many it
+    // wrote.
+    unsafe {
+        let mut count = 0u32;
+        if CGGetEventTapList(0, std::ptr::null_mut(), &raw mut count) != 0 || count == 0 {
+            return None;
+        }
+        let mut taps = vec![EventTapInformation::default(); count.to::<usize>()];
+        let mut filled = 0u32;
+        if CGGetEventTapList(count, taps.as_mut_ptr(), &raw mut filled) != 0 {
+            return None;
+        }
+        let process = getpid();
+        taps.iter()
+            .take(filled.min(count).to::<usize>())
+            .find(|tap| tap.tapping_process == process && tap.options == EVENT_TAP_OPTION_DEFAULT)
+            .map(|tap| tap.events_of_interest & keys == keys)
+    }
+}
 
 // The Text Input Sources calls run on the main thread only: HIToolbox ends the process when the engine's worker or the
 // tap's thread makes one. libdispatch carries a job there.
@@ -490,8 +541,10 @@ impl MacAPI for NativeMacAPI {
     fn accessibility_trusted(&self, prompt: bool) -> bool {
         // SAFETY: the options live for the call and are released after it; the callbacks are the system's own.
         unsafe {
+            // Both switches: Accessibility lets the tap hold keys back and post its own, Input Monitoring lets it see the
+            // keys at all (`tap_hears_keys`).
             if !prompt {
-                return AXIsProcessTrusted();
+                return AXIsProcessTrusted() && CGPreflightListenEventAccess();
             }
             let (keys, values) = ([kAXTrustedCheckOptionPrompt], [kCFBooleanTrue]);
             let options = CFDictionaryCreate(std::ptr::null(), keys.as_ptr(), values.as_ptr(), 1, &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks);
@@ -499,12 +552,17 @@ impl MacAPI for NativeMacAPI {
             if !options.is_null() {
                 CFRelease(options);
             }
-            trusted
+            // The request puts KeySwitch in the Input Monitoring list and asks once; later it only answers.
+            let listening = CGPreflightListenEventAccess() || CGRequestListenEventAccess();
+            trusted && listening
         }
     }
 
     fn open_accessibility_settings(&self) -> bool {
-        let Ok(address) = CString::new(ACCESSIBILITY_SETTINGS_URL) else { return false };
+        // SAFETY: plain queries of this process's permissions.
+        let only_listening_missing = unsafe { AXIsProcessTrusted() && !CGPreflightListenEventAccess() };
+        let pane = if only_listening_missing { INPUT_MONITORING_SETTINGS_URL } else { ACCESSIBILITY_SETTINGS_URL };
+        let Ok(address) = CString::new(pane) else { return false };
         // SAFETY: the created objects are released here.
         unsafe {
             let text = CFStringCreateWithCString(std::ptr::null(), address.as_ptr(), CF_STRING_ENCODING_UTF8);
@@ -536,13 +594,16 @@ impl MacAPI for NativeMacAPI {
             let tap = CGEventTapCreate(SESSION_EVENT_TAP, HEAD_INSERT_EVENT_TAP, EVENT_TAP_OPTION_DEFAULT, mask, on_event, std::ptr::null_mut());
             if tap.is_null() {
                 *locked(&TAP_LISTENER) = None;
-                return Err(BackendError::Failed("macOS отказала в перехвате клавиатуры: разрешите KeySwitch в разделе «Конфиденциальность и безопасность» → «Универсальный доступ»".to_owned()));
+                return Err(BackendError::Failed("macOS отказала в перехвате клавиатуры: разрешите KeySwitch в разделах «Конфиденциальность и безопасность» → «Универсальный доступ» и «Мониторинг ввода»".to_owned()));
             }
             self.state.tap.store(tap.to::<usize>(), Ordering::SeqCst);
             let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
             self.state.tap_source.store(source.to::<usize>(), Ordering::SeqCst);
             CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
             CGEventTapEnable(tap, true);
+            if tap_hears_keys() == Some(false) {
+                ks_config::logsetup::warning(LOGGER, "macOS took key presses out of the keyboard tap: allow KeySwitch in Privacy & Security > Input Monitoring");
+            }
             ready();
             while !self.state.stop.load(Ordering::SeqCst) {
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, EVENT_TAP_RUN_LOOP_SLICE_SECONDS, false);

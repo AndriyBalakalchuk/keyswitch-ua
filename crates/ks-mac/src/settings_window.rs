@@ -543,12 +543,12 @@ pub fn show(services: &Arc<Services>) {
             add(root, make_label(rect(PAD + 48.0, y + 21.0, CARD_WIDTH - 48.0, 16.0), s.subtitle, 11.0, WEIGHT_REGULAR, Some(secondary_color())));
             y += 38.0 + SECTION_GAP;
 
-            // The Accessibility permission, while macOS has not granted it.
+            // The Accessibility and Input Monitoring permissions, while macOS has not granted them.
             if awaiting {
                 let orange: Id = msg_send![class!(NSColor), systemOrangeColor];
                 let fill: Id = msg_send![orange, colorWithAlphaComponent: 0.12f64];
                 let border: Id = msg_send![orange, colorWithAlphaComponent: 0.35f64];
-                add(root, make_card(rect(PAD, y, CARD_WIDTH, 84.0), fill, border, 14.0));
+                add(root, make_card(rect(PAD, y, CARD_WIDTH, 100.0), fill, border, 14.0));
                 let warning = symbol("exclamationmark.triangle.fill", "");
                 if !warning.is_null() {
                     let image_view: Id = msg_send![class!(NSImageView), imageViewWithImage: warning];
@@ -557,9 +557,9 @@ pub fn show(services: &Arc<Services>) {
                     add(root, image_view);
                 }
                 let text_x = PAD + INSET + 28.0;
-                add(root, make_wrapping_label(rect(text_x, y + 12.0, CARD_WIDTH - INSET - 28.0 - INSET, 32.0), s.permission_banner, 12.0, None));
-                add(root, make_button(rect(text_x - 6.0, y + 48.0, 280.0, 28.0), s.tray_open_accessibility, TAG_OPEN_ACCESSIBILITY, target));
-                y += 84.0 + SECTION_GAP;
+                add(root, make_wrapping_label(rect(text_x, y + 12.0, CARD_WIDTH - INSET - 28.0 - INSET, 48.0), s.permission_banner, 12.0, None));
+                add(root, make_button(rect(text_x - 6.0, y + 64.0, 280.0, 28.0), s.tray_open_accessibility, TAG_OPEN_ACCESSIBILITY, target));
+                y += 100.0 + SECTION_GAP;
             }
 
             // Status: the current layout in a round badge, whether conversion works, and the switch that turns it off.

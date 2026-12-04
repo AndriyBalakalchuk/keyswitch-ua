@@ -110,7 +110,7 @@ const KEY_NAMES: [(u32, &str); 46] = [
 pub const POINTER_KEY_NAME: &str = "Pointer";
 
 pub const PERMISSION_MISSING_MESSAGE: &str =
-    "Нет разрешения на перехват клавиатуры: включите KeySwitch в разделе «Конфиденциальность и безопасность» → «Универсальный доступ»";
+    "Нет разрешения на перехват клавиатуры: включите KeySwitch в разделах «Конфиденциальность и безопасность» → «Универсальный доступ» и «Мониторинг ввода»";
 
 const SESSION_TYPE: &str = "quartz";
 const DISPLAY_NAME: &str = "macOS window server";

@@ -42,13 +42,13 @@ Prebuilt packages are published on [GitHub Releases](https://github.com/AndriyBa
 
 | Platform | Asset | Notes |
 |---|---|---|
-| **macOS** (Apple Silicon / Intel, macOS 13+) | `KeySwitch-<ver>-macos-arm64.zip` / `x86_64.zip` | Extract `KeySwitch.app` to `/Applications` and enable Accessibility access in *System Settings → Privacy & Security → Accessibility*. |
+| **macOS** (Apple Silicon / Intel, macOS 13+) | `KeySwitch-<ver>-macos-arm64.zip` / `x86_64.zip` | Extract `KeySwitch.app` to `/Applications` and allow it in *System Settings → Privacy & Security* under both **Accessibility** and **Input Monitoring**. |
 | **Windows** (10/11 x64, ARM64) | `KeySwitch-Setup-<ver>-<arch>.exe` or `KeySwitch-<ver>-windows-<arch>.zip` | Run the installer or unpack the portable archive. |
 | **Linux** (Ubuntu 24.04+ / Debian, X11 & Wayland) | `keyswitch_<ver>_amd64.deb` | Install with `sudo apt install ./keyswitch_<ver>_amd64.deb`. |
 
 ### First launch on macOS
 
-Builds are signed with the project's own certificate, not an Apple Developer ID, so macOS asks for confirmation on the first launch: open `KeySwitch.app` with **Open** from its context menu (or *System Settings → Privacy & Security → Open Anyway*). Then grant **Accessibility** access — updates are signed with the same certificate, so the permission survives updates.
+Builds are signed with the project's own certificate, not an Apple Developer ID, so macOS asks for confirmation on the first launch: open `KeySwitch.app` with **Open** from its context menu (or *System Settings → Privacy & Security → Open Anyway*). Then grant **Accessibility** and **Input Monitoring**: without the second, macOS withholds key presses from the app and double Shift has nothing to convert. Updates are signed with the same certificate, so the permissions survive updates.
 
 ### Linux Wayland Notes
 
