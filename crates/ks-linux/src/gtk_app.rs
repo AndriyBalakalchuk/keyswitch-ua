@@ -41,6 +41,7 @@ impl SensitiveAtspiReader {
 // SAFETY: AtspiFieldReader is only ever accessed while holding `self.inner` mutex.
 #[expect(unsafe_code, reason = "serialized access to AT-SPI field reader behind a Mutex")]
 unsafe impl Send for SensitiveAtspiReader {}
+// SAFETY: AtspiFieldReader is only ever accessed while holding `self.inner` mutex.
 #[expect(unsafe_code, reason = "serialized access to AT-SPI field reader behind a Mutex")]
 unsafe impl Sync for SensitiveAtspiReader {}
 
@@ -145,7 +146,6 @@ fn build_updates() -> Arc<dyn UpdateController> {
 }
 
 #[must_use]
-#[expect(clippy::too_many_lines, reason = "application startup wires backend, tray, settings, and updates")]
 pub fn run(hidden: bool, no_engine: bool) -> i32 {
     let application = adw::Application::builder().application_id(APP_ID).build();
 
@@ -217,7 +217,9 @@ pub fn run(hidden: bool, no_engine: bool) -> i32 {
     let start_hidden = hidden || initial.start_hidden;
     application.connect_activate(move |_| {
         with_app(|app| {
-            if !app.initialized.replace(true) {
+            if app.initialized.replace(true) {
+                show_settings(app);
+            } else {
                 *app.hold.borrow_mut() = Some(app.application.hold());
                 let icon_dir = resource_dir();
                 match StatusNotifierItem::start(
@@ -240,8 +242,6 @@ pub fn run(hidden: bool, no_engine: bool) -> i32 {
                 if !start_hidden {
                     show_settings(app);
                 }
-            } else {
-                show_settings(app);
             }
         });
     });

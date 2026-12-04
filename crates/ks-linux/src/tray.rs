@@ -197,11 +197,13 @@ impl ItemObject {
         false
     }
 
-    fn activate(&self, _x: i32, _y: i32) {
+    fn activate(&self, x: i32, y: i32) {
+        let _ = (x, y);
         (self.shared.on_action)(TrayAction::ShowSettings);
     }
 
-    fn secondary_activate(&self, _x: i32, _y: i32) {
+    fn secondary_activate(&self, x: i32, y: i32) {
+        let _ = (x, y);
         (self.shared.on_action)(TrayAction::ToggleEngine);
     }
 
@@ -252,7 +254,8 @@ impl MenuObject {
             .ok_or_else(|| zbus::fdo::Error::Failed(format!("unknown property {name}")))
     }
 
-    fn event(&self, id: i32, event_id: String, _data: Value<'_>, _timestamp: u32) {
+    fn event(&self, id: i32, event_id: String, data: Value<'_>, timestamp: u32) {
+        let _ = (data, timestamp);
         if event_id == "clicked"
             && let Some(action) = action_of(id)
         {
@@ -260,7 +263,8 @@ impl MenuObject {
         }
     }
 
-    fn about_to_show(&self, _id: i32) -> bool {
+    fn about_to_show(&self, id: i32) -> bool {
+        let _ = id;
         false
     }
 

@@ -112,7 +112,6 @@ pub fn resource_dir() -> PathBuf {
     if system_dir.is_dir() { system_dir } else { PathBuf::from("resources") }
 }
 
-#[must_use]
 pub fn selection_factory() -> SelectionFactory {
     Box::new(|process_for_window: ProcessForWindow| {
         Box::new(AtspiSelectionReader::new(Box::new(atspi_bus::connect), process_for_window))

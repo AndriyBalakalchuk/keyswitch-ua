@@ -42,13 +42,12 @@ fn installed_applications() -> Vec<(String, String)> {
         let name = info.name().to_string();
         let ident = info
             .id()
-            .map(|id| id.to_string().trim_end_matches(".desktop").to_owned())
-            .unwrap_or_else(|| name.clone());
+            .map_or_else(|| name.clone(), |id| id.to_string().trim_end_matches(".desktop").to_owned());
         if !ident.is_empty() && !apps.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(&ident)) {
             apps.push((ident, name));
         }
     }
-    apps.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    apps.sort_by_key(|a| a.1.to_lowercase());
     apps
 }
 
