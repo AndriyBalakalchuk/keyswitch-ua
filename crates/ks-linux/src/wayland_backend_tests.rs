@@ -308,7 +308,7 @@ fn focus_window_and_group_helpers_follow_the_compositor() {
     assert_eq!(backend.current_group().unwrap(), 0);
     backend.switch_group(1).unwrap();
     assert_eq!(api.st().switch_requests, vec![RU]);
-    assert!(error_text(backend.switch_group(5)).contains("Неизвестная группа"));
+    assert!(error_text(backend.switch_group(5)).contains("Невідома група"));
     // A request the compositor accepts but does not apply is reported as unconfirmed.
     api.st().accept_switch = true;
     api.st().current_index = EN;

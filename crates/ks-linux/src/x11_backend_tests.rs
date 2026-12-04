@@ -278,10 +278,16 @@ fn a_key_event_carries_its_characters_in_every_group() {
     let backend = opened(&fake);
     let event = backend.shared.decode_event(&*fake, &payload(2, A, 0, 77)).expect("a key");
     assert_eq!((event.pressed, event.keycode, event.key_name.as_str()), (true, u32::from(A), "a"));
-    assert_eq!((event.character.as_str(), event.characters.clone(), event.group, event.timestamp), ("a", vec!["a".to_owned(), "ф".to_owned()], 0, 77));
+    assert_eq!(
+        (event.character.as_str(), event.characters.clone(), event.group, event.timestamp),
+        ("a", vec!["a".to_owned(), "ф".to_owned(), "a".to_owned()], 0, 77),
+    );
     let second_group = backend.shared.decode_event(&*fake, &payload(3, A, 1 << 13 | 1, 5)).expect("a release");
     assert!(!second_group.pressed && second_group.group == 1);
-    assert_eq!((second_group.character.as_str(), second_group.characters.clone()), ("Ф", vec!["A".to_owned(), "Ф".to_owned()]));
+    assert_eq!(
+        (second_group.character.as_str(), second_group.characters.clone()),
+        ("Ф", vec!["A".to_owned(), "Ф".to_owned(), "A".to_owned()]),
+    );
 }
 
 /// A press names the window that has the keyboard as the key is read, as `focused_window` names it: the window of the
@@ -312,8 +318,8 @@ fn a_press_names_the_window_that_has_the_keyboard() {
 fn the_group_is_the_one_in_the_event_state_and_a_missing_one_gives_no_character() {
     let fake = Fake::new();
     let backend = opened(&fake);
-    let third = backend.shared.decode_event(&*fake, &payload(2, A, 2 << 13, 1)).expect("a key");
-    assert_eq!((third.group, third.character.as_str()), (2, ""), "two characters are known, the group is the third");
+    let fourth = backend.shared.decode_event(&*fake, &payload(2, A, 3 << 13, 1)).expect("a key");
+    assert_eq!((fourth.group, fourth.character.as_str()), (3, ""), "three groups are known, the group is the fourth");
 }
 
 #[test]
@@ -486,7 +492,7 @@ fn the_group_is_read_and_switched_inside_the_known_range() {
     backend.shared.open().expect("open");
     fake.with(|state| state.group = 1);
     assert_eq!(backend.current_group(), Ok(1));
-    assert_eq!(backend.switch_group(2).expect_err("unknown").to_string(), "Неизвестная группа раскладки 2");
+    assert_eq!(backend.switch_group(3).expect_err("unknown").to_string(), "Неизвестная группа раскладки 3");
     assert!(backend.switch_group(0).is_ok());
     assert_eq!(fake.calls(), vec![Call::Lock(0), Call::Flush]);
     fake.with(|state| state.fail_lock = Some(1));

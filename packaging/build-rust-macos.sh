@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
 # Build the macOS application bundle for KeySwitch UA from the Rust workspace,
-# optionally signed when KEYSWITCH_SIGN_IDENTITY is provided.
+# supporting native or cross-architecture builds (arm64 / x86_64) via Apple's universal SDK.
 #
-# Usage: packaging/build-rust-macos.sh [output-directory]
+# Usage: packaging/build-rust-macos.sh [output-directory] [arm64|x86_64]
 set -euo pipefail
 
 project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 output_dir="${1:-$project_dir/dist}"
+architecture="${2:-$(uname -m)}"
+case "$architecture" in
+    arm64)  rust_target="aarch64-apple-darwin" ;;
+    x86_64) rust_target="x86_64-apple-darwin" ;;
+    *)
+        printf 'Unsupported macOS architecture: %s (expected arm64 or x86_64)\n' "$architecture" >&2
+        exit 1
+        ;;
+esac
+
 version="$(sed -nE 's/^version = "([^"]+)"/\1/p' "$project_dir/Cargo.toml" | head -n 1)"
 minimum_macos="13.0"
 sign_identity="${KEYSWITCH_SIGN_IDENTITY:-}"
@@ -14,7 +24,7 @@ sign_keychain="${KEYSWITCH_SIGN_KEYCHAIN:-}"
 bundle_identifier="io.github.andriybalakalchuk.KeySwitchUA"
 app_name="KeySwitch"
 display_name="KeySwitch UA"
-native_output="$output_dir/macos-native"
+native_output="$output_dir/macos-native-$architecture"
 bundle="$native_output/$app_name.app"
 
 # shellcheck source=packaging/macos-signing.sh
@@ -26,11 +36,11 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 export MACOSX_DEPLOYMENT_TARGET="$minimum_macos"
-cargo build --release --locked -p ks-mac --manifest-path "$project_dir/Cargo.toml"
+cargo build --release --locked -p ks-mac --target "$rust_target" --manifest-path "$project_dir/Cargo.toml"
 
 rm -rf "$native_output"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/resources" "$bundle/Contents/Resources/licenses"
-cp "$project_dir/target/release/$app_name" "$bundle/Contents/MacOS/$app_name"
+cp "$project_dir/target/$rust_target/release/$app_name" "$bundle/Contents/MacOS/$app_name"
 strip -x "$bundle/Contents/MacOS/$app_name"
 cp "$project_dir"/resources/keyswitch*.svg "$bundle/Contents/Resources/resources/"
 cp "$project_dir/LICENSE" "$bundle/Contents/Resources/licenses/LICENSE.KeySwitch.txt"
@@ -75,7 +85,6 @@ if [[ -n "$sign_identity" ]]; then
     codesign --verify --strict --deep --verbose=2 "$bundle"
 fi
 
-architecture="$(uname -m)"
 archive="$output_dir/${app_name}-${version}-macos-${architecture}.zip"
 rm -f "$archive"
 ditto -c -k --keepParent "$bundle" "$archive"

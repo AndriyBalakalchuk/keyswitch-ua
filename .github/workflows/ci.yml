@@ -113,16 +113,8 @@ jobs:
           retention-days: 30
 
   macos:
-    name: macOS (${{ matrix.architecture }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-26
-            architecture: arm64
-          - runner: macos-15-intel
-            architecture: x86_64
-    runs-on: ${{ matrix.runner }}
+    name: macOS (x86_64 & arm64)
+    runs-on: macos-15-intel
     timeout-minutes: 30
     env:
       SIGNING_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12 }}
@@ -132,8 +124,8 @@ jobs:
       NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
     steps:
       - uses: actions/checkout@v7
-      - name: Install Rust toolchain
-        run: packaging/toolchain.sh clippy
+      - name: Install Rust toolchain (x86_64 + arm64 targets)
+        run: packaging/toolchain.sh clippy x86_64-apple-darwin aarch64-apple-darwin
       - name: Clippy & test macOS crate
         run: |
           cargo clippy -p ks-mac --all-targets
@@ -154,36 +146,43 @@ jobs:
           test -n "$identity"
           echo "KEYSWITCH_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
           echo "KEYSWITCH_SIGN_KEYCHAIN=build.keychain" >> "$GITHUB_ENV"
-      - name: Build macOS bundle
-        run: packaging/build-rust-macos.sh dist
-      - name: Smoke-test bundle
+      - name: Build macOS bundles (x86_64 & arm64)
         run: |
-          dist/macos-native/KeySwitch.app/Contents/MacOS/KeySwitch --version
+          packaging/build-rust-macos.sh dist x86_64
+          packaging/build-rust-macos.sh dist arm64
+      - name: Smoke-test x86_64 bundle & verify arm64 Mach-O slice
+        run: |
+          dist/macos-native-x86_64/KeySwitch.app/Contents/MacOS/KeySwitch --version
           set +e
-          dist/macos-native/KeySwitch.app/Contents/MacOS/KeySwitch --diagnose > diag.json
+          dist/macos-native-x86_64/KeySwitch.app/Contents/MacOS/KeySwitch --diagnose > diag.json
           code=$?
           set -e
           cat diag.json
           test "$code" -eq 0 -o "$code" -eq 1
           jq -e '.session_type == "quartz"' diag.json
-      - name: Notarize bundle (if configured)
+          lipo -archs dist/macos-native-arm64/KeySwitch.app/Contents/MacOS/KeySwitch | grep -qx arm64
+      - name: Notarize bundles (if configured)
         if: ${{ env.KEYSWITCH_SIGN_IDENTITY != '' && env.NOTARY_KEY != '' }}
         run: |
-          bundle="dist/macos-native/KeySwitch.app"
           key="$RUNNER_TEMP/notary-key.p8"
-          submission="$RUNNER_TEMP/KeySwitch-notarization.zip"
-          trap 'rm -f "$key" "$submission"' EXIT
+          trap 'rm -f "$key"' EXIT
           printf '%s\n' "$NOTARY_KEY" > "$key"
-          ditto -c -k --keepParent "$bundle" "$submission"
-          xcrun notarytool submit "$submission" --key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
-          xcrun stapler staple "$bundle"
-          xcrun stapler validate "$bundle"
-          archive="$(find dist -maxdepth 1 -name 'KeySwitch-*-macos-*.zip' -print -quit)"
-          rm -f "$archive"
-          ditto -c -k --keepParent "$bundle" "$archive"
+          for arch in x86_64 arm64; do
+            bundle="dist/macos-native-$arch/KeySwitch.app"
+            submission="$RUNNER_TEMP/KeySwitch-notarization-$arch.zip"
+            ditto -c -k --keepParent "$bundle" "$submission"
+            xcrun notarytool submit "$submission" --key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
+            rm -f "$submission"
+            xcrun stapler staple "$bundle"
+            xcrun stapler validate "$bundle"
+            archive="$(find dist -maxdepth 1 -name "KeySwitch-*-macos-$arch.zip" -print -quit)"
+            test -n "$archive"
+            rm -f "$archive"
+            ditto -c -k --keepParent "$bundle" "$archive"
+          done
       - uses: actions/upload-artifact@v7
         with:
-          name: keyswitch-release-macos-${{ matrix.architecture }}
+          name: keyswitch-release-macos
           path: dist/KeySwitch-*-macos-*.zip
           retention-days: 30
 
