@@ -1,33 +1,28 @@
-//! The settings window in `AppKit`: tabs built from the same setting descriptions as on Windows, the lists and actions beside
-//! them, the learning prompt and the rule editor.
+//! Clean, compact single-window AppKit Settings UI for KeySwitch UA (macOS).
+//!
+//! Includes only: interface language (UK/EN), conversion trigger/hotkey, autostart,
+//! excluded applications, and explicit manual update check/install.
 #![cfg_attr(target_os = "macos", expect(unsafe_code, reason = "calls into the macOS system libraries"))]
-use ks_cast::To as _;
+
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use ks_config::history::data_dir;
-use ks_config::learning::{RuleAction, RuleMatch};
-use ks_engine::LearningPrompt;
-use ks_engine::engine::{Hotkey, single_key_conflict};
-use ks_engine::rule_editor::{RuleDraft, build_rule, draft_from_prompt, layout_hint, prompt_word_line};
-use ks_ui::hints::{HintView, Place};
-use ks_ui::windows_ui_model::{hotkey_problem_text, is_hotkey_setting, settings_window_title, SettingSpec, truthy, ControlKind, control_text, choice_value, parse_number, status_line, string_list, history_row, learning_count_text, rule_row, catalog_label, autocorrection_settings, trigger_settings, application_settings, manual_switch_settings, hotkey_settings, system_settings, diagnostic_settings, rule_settings, update_view};
+use ks_cast::To as _;
+use ks_config::constants::MODE_CUSTOM;
+use ks_engine::Hotkey;
+use ks_ui::i18n::{LANGUAGE_CHOICES, UiLang, hotkey_problem_text, strings, trigger_choices};
+use ks_ui::update_view::update_view;
 use ks_updates::UpdateSnapshot;
 use objc2::encode::{Encode, Encoding, RefEncode};
-use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel};
-use serde_json::{Value, json};
 
-use crate::constants::{BOX_TITLE_NONE, BOX_TYPE_CUSTOM, HINT_CARD_CORNER_POINTS, HINT_MARKER_BORDER_POINTS, HINT_MARKER_CORNER_POINTS, HINT_MARKER_INSET_POINTS, WINDOW_ORDER_BELOW};
-use crate::desktop_app::{self, Services, awaiting_permission, quit};
-use crate::hint_panel::{card_view, hint_target};
-use crate::hint_place::{page_slot, settings_page};
-use crate::macos_app::{PERMISSION_WAIT_STATUS, VERSION};
+use crate::desktop_app::{Services, awaiting_permission, open_permission_settings, quit, sync_autostart};
+use crate::macos_app::VERSION;
 use crate::macos_backend::key_name_exists;
 use crate::macos_native::run_on_main;
+use crate::macos_objc::{Id, string, text_of};
 use crate::macos_system::MacApplicationCatalog;
-use crate::macos_update::mac_update_settings;
-use crate::macos_objc::{Id, open_path, string, text_of};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -50,19 +45,19 @@ pub struct Rect {
     pub size: Size,
 }
 
-// SAFETY: the layouts are those of CGPoint, CGSize and CGRect, as their encodings say.
+// SAFETY: matches CoreGraphics CGPoint layout.
 unsafe impl Encode for Point {
     const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
 }
-// SAFETY: as above.
+// SAFETY: matches CoreGraphics CGSize layout.
 unsafe impl Encode for Size {
     const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
 }
-// SAFETY: as above.
+// SAFETY: matches CoreGraphics CGRect layout.
 unsafe impl Encode for Rect {
     const ENCODING: Encoding = Encoding::Struct("CGRect", &[Point::ENCODING, Size::ENCODING]);
 }
-// SAFETY: as above.
+// SAFETY: matches CoreGraphics CGRect pointer encoding.
 unsafe impl RefEncode for Rect {
     const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
 }
@@ -72,89 +67,43 @@ pub fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
     Rect { origin: Point { x, y }, size: Size { width, height } }
 }
 
-const WINDOW_WIDTH: f64 = 760.0;
-const WINDOW_HEIGHT: f64 = 620.0;
-const PAGE_WIDTH: f64 = 700.0;
-const MARGIN: f64 = 16.0;
+const WINDOW_WIDTH: f64 = 520.0;
+const WINDOW_HEIGHT: f64 = 580.0;
 const STYLE_TITLED_CLOSABLE_MINIATURIZABLE: u64 = 1 | 2 | 4;
-pub const STYLE_PANEL_NONACTIVATING: u64 = 1 << 7;
-pub const BUFFERED: u64 = 2;
+const BUFFERED: u64 = 2;
 const BUTTON_TYPE_SWITCH: u64 = 3;
-pub const WINDOW_LEVEL_FLOATING: isize = 3;
+const BEZEL_ROUNDED: u64 = 1;
 
-const PAGES: [(&str, &str); 10] = [
-    ("overview", "Обзор"),
-    ("autocorrection", "Автокоррекция"),
-    ("layouts", "Раскладки"),
-    ("hotkeys", "Горячие клавиши"),
-    ("exclusions", "Исключения"),
-    ("appearance", "Внешний вид"),
-    ("history", "История"),
-    ("updates", "Обновления"),
-    ("maintenance", "Обслуживание"),
-    ("about", "О программе"),
-];
-
-// The actions of the plain buttons, by their tags.
-const ACTION_SAVE_EXCLUSIONS: isize = 1;
-const ACTION_REFRESH_HISTORY: isize = 2;
-const RELEASES_PAGE: &str = "https://github.com/olegius88/keyswitch/releases";
-const UPDATES_NOTE: &str = "Обновления берутся только из выпусков KeySwitch на GitHub: архив сверяется по SHA-256, новая версия — по подписи разработчика, поэтому разрешение «Универсальный доступ» сохраняется. Если новая версия не запустится, вернётся прежняя.";
-const ACTION_OPEN_RELEASES: isize = 3;
-const ACTION_CHECK_UPDATES: isize = 11;
-const ACTION_INSTALL_UPDATE: isize = 12;
-const ACTION_ADD_RULE: isize = 4;
-const ACTION_CLEAR_RULES: isize = 5;
-const ACTION_OPEN_LOGS: isize = 6;
-const ACTION_RESET_SETTINGS: isize = 7;
-const ACTION_QUIT: isize = 8;
-const ACTION_ADD_APPLICATION: isize = 10;
+const TAG_LANGUAGE: isize = 1;
+const TAG_TRIGGER: isize = 2;
+const TAG_APPLY_HOTKEY: isize = 3;
+const TAG_AUTOSTART: isize = 4;
+const TAG_ENABLED: isize = 5;
+const TAG_ADD_APP: isize = 6;
+const TAG_SAVE_EXCLUSIONS: isize = 7;
+const TAG_CHECK_UPDATES: isize = 8;
+const TAG_INSTALL_UPDATE: isize = 9;
+const TAG_OPEN_ACCESSIBILITY: isize = 10;
+const TAG_QUIT: isize = 11;
 
 struct Ui {
     services: Arc<Services>,
     window: Id,
-    tabs: Id,
     target: Id,
-    specs: Vec<SettingSpec>,
-    controls: Vec<Id>,
-    status: Id,
-    catalog: Id,
+    lang_popup: Id,
+    trigger_popup: Id,
+    hotkey_field: Id,
+    hotkey_apply_btn: Id,
+    autostart_check: Id,
+    enabled_check: Id,
+    app_picker: Id,
     catalog_items: Vec<(String, String)>,
-    applications: Id,
-    words: Id,
-    history: Id,
-    rules: Id,
-    prompt: Id,
-    prompt_text: Id,
-    pages: Vec<PageView>,
-    cards: Vec<HintCard>,
-    /// The control a hint led to when its text was clicked.
-    marked: Id,
-    /// The Updates page: what the manager says, the version found, the download, and the buttons that depend on them.
-    update_status: Id,
-    update_version: Id,
-    update_progress: Id,
-    update_check: Id,
-    update_install: Id,
-    update_release: Id,
-    release_url: String,
-}
-
-/// A tab's scrolling view and how tall it is now.
-struct PageView {
-    identifier: &'static str,
-    document: Id,
-    height: f64,
-}
-
-/// A hint on top of a page: the page's controls moved down by `shift` to make room.
-struct HintCard {
-    id: &'static str,
-    slot: isize,
-    page: usize,
-    view: Id,
-    marker: Id,
-    shift: f64,
+    exclusions_text: Id,
+    update_status_label: Id,
+    update_check_btn: Id,
+    update_install_btn: Id,
+    status_label: Id,
+    current_lang: UiLang,
 }
 
 thread_local! {
@@ -162,1017 +111,459 @@ thread_local! {
 }
 
 fn with_ui<T>(action: impl FnOnce(&mut Ui) -> T) -> Option<T> {
-    UI.with(|ui| ui.try_borrow_mut().ok().and_then(|mut ui| ui.as_mut().map(action)))
+    UI.with(|ui| ui.try_borrow_mut().ok().and_then(|mut guard| guard.as_mut().map(action)))
 }
 
-extern "C-unwind" fn control_changed(_this: &AnyObject, _selector: Sel, sender: *mut AnyObject) {
-    // SAFETY: the sender is the control AppKit passes for the time of this call.
-    let tag: isize = unsafe { msg_send![sender, tag] };
-    let index = tag.bits::<usize>();
-    run_on_main(Box::new(move || {
-        with_ui(|ui| ui.save_control(index));
-    }));
-}
-
-/// Closing the window hides it, or ends the program when the setting says so and nothing else is left to reach it.
-extern "C-unwind" fn window_will_close(_this: &AnyObject, _selector: Sel, _notification: *mut AnyObject) {
-    run_on_main(Box::new(|| {
-        // A card counts as shown once drawn: the next opening of the window does not bring it back.
-        remove_hint_cards();
-        let keep = with_ui(|ui| setting_is_on(ui, "general.close_to_tray") && setting_is_on(ui, "appearance.show_indicator"));
-        if keep == Some(false) {
-            quit();
-        }
-    }));
-}
-
-/// Another page is in front: the hints may have something to say on it.
-extern "C-unwind" fn tab_selected(_this: &AnyObject, _selector: Sel, _tabs: *mut AnyObject, _item: *mut AnyObject) {
-    run_on_main(Box::new(show_page_card));
-}
-
-fn setting_is_on(ui: &Ui, path: &str) -> bool {
-    ui.services.settings.get(path).as_ref().is_none_or(truthy)
-}
-
-extern "C-unwind" fn button_pressed(_this: &AnyObject, _selector: Sel, sender: *mut AnyObject) {
-    // SAFETY: the sender is the button AppKit passes for the time of this call.
-    let tag: isize = unsafe { msg_send![sender, tag] };
-    run_on_main(Box::new(move || action(tag)));
-}
-
-extern "C-unwind" fn is_flipped(_this: &AnyObject, _selector: Sel) -> Bool {
-    Bool::YES
-}
-
-fn register_classes() -> Option<&'static AnyClass> {
-    let mut flipped = ClassBuilder::new(c"KeySwitchFlippedView", class!(NSView))?;
-    // SAFETY: the function has the signature of the selector.
-    unsafe { flipped.add_method(sel!(isFlipped), { let method: extern "C-unwind" fn(_, _) -> _ = is_flipped; method }) };
-    flipped.register();
-    let mut target = ClassBuilder::new(c"KeySwitchSettingsTarget", class!(NSObject))?;
-    // SAFETY: the functions have the signatures of these selectors.
-    unsafe {
-        target.add_method(sel!(controlChanged:), { let method: extern "C-unwind" fn(_, _, _) = control_changed; method });
-        target.add_method(sel!(buttonPressed:), { let method: extern "C-unwind" fn(_, _, _) = button_pressed; method });
-        target.add_method(sel!(windowWillClose:), { let method: extern "C-unwind" fn(_, _, _) = window_will_close; method });
-        target.add_method(sel!(tabView:didSelectTabViewItem:), { let method: extern "C-unwind" fn(_, _, _, _) = tab_selected; method });
-    }
-    Some(target.register())
-}
-
-fn add(parent: Id, child: Id) {
-    // SAFETY: messages on the main thread to live views.
-    unsafe {
-        let _: () = msg_send![parent, addSubview: child];
-    }
-}
-
-/// A wrapping label placed at `y`; says how tall it came out.
-fn label(parent: Id, text: &str, y: f64, small: bool) -> f64 {
-    // SAFETY: messages on the main thread; the label stays alive as a subview of its parent.
-    unsafe {
-        let field: Id = msg_send![class!(NSTextField), wrappingLabelWithString: string(text)];
-        if small {
-            let font: Id = msg_send![class!(NSFont), systemFontOfSize: 11.0_f64];
-            let _: () = msg_send![field, setFont: font];
-            let color: Id = msg_send![class!(NSColor), secondaryLabelColor];
-            let _: () = msg_send![field, setTextColor: color];
-        }
-        let fitted: Size = msg_send![field, sizeThatFits: Size { width: PAGE_WIDTH - 2.0 * MARGIN, height: 10000.0 }];
-        let _: () = msg_send![field, setFrame: rect(MARGIN, y, PAGE_WIDTH - 2.0 * MARGIN, fitted.height)];
-        add(parent, field);
-        fitted.height
-    }
-}
-
-/// A label whose text changes, `height` tall.
-fn changing_label(parent: Id, y: f64, height: f64, small: bool) -> Id {
-    // SAFETY: messages on the main thread; the label stays alive as a subview of its parent.
-    unsafe {
-        let field: Id = msg_send![class!(NSTextField), wrappingLabelWithString: string("")];
-        if small {
-            let color: Id = msg_send![class!(NSColor), secondaryLabelColor];
-            let _: () = msg_send![field, setTextColor: color];
-        }
-        let _: () = msg_send![field, setFrame: rect(MARGIN, y, PAGE_WIDTH - 2.0 * MARGIN, height)];
-        add(parent, field);
-        field
-    }
-}
-
-fn set_enabled(control: Id, enabled: bool) {
-    if !control.is_null() {
-        // SAFETY: a message on the main thread to a live control.
-        unsafe {
-            let _: () = msg_send![control, setEnabled: enabled];
-        }
-    }
-}
-
-fn button(parent: Id, target: Id, title: &str, tag: isize, x: f64, y: f64, width: f64) -> Id {
-    // SAFETY: messages on the main thread; the button stays alive as a subview of its parent.
-    unsafe {
-        let made: Id = msg_send![class!(NSButton), buttonWithTitle: string(title), target: target, action: sel!(buttonPressed:)];
-        let _: () = msg_send![made, setTag: tag];
-        let _: () = msg_send![made, setFrame: rect(x, y, width, 28.0)];
-        add(parent, made);
-        made
-    }
-}
-
-fn text_area(parent: Id, y: f64, height: f64, editable: bool) -> Id {
-    // SAFETY: messages on the main thread; the views stay alive through their parents.
-    unsafe {
-        let scroll: Id = msg_send![class!(NSTextView), scrollableTextView];
-        let _: () = msg_send![scroll, setFrame: rect(MARGIN, y, PAGE_WIDTH - 2.0 * MARGIN, height)];
-        let view: Id = msg_send![scroll, documentView];
-        let _: () = msg_send![view, setEditable: editable];
-        let _: () = msg_send![view, setRichText: false];
-        // Quotes and dashes typed into a list must stay as typed.
-        let _: () = msg_send![view, setAutomaticQuoteSubstitutionEnabled: false];
-        let _: () = msg_send![view, setAutomaticDashSubstitutionEnabled: false];
-        let _: () = msg_send![view, setAutomaticTextReplacementEnabled: false];
-        add(parent, scroll);
-        view
-    }
-}
-
-fn set_area(view: Id, text: &str) {
-    if view.is_null() {
-        return;
-    }
-    objc2::rc::autoreleasepool(|_| {
-        // SAFETY: a message on the main thread to a live text view.
-        unsafe {
-            let _: () = msg_send![view, setString: string(text)];
-        }
-    });
-}
-
-fn area_text(view: Id) -> String {
-    objc2::rc::autoreleasepool(|_| {
-        // SAFETY: a message on the main thread to a live text view.
-        let value: Id = unsafe { msg_send![view, string] };
-        text_of(value)
-    })
-}
-
-fn set_label(field: Id, text: &str) {
-    if field.is_null() {
-        return;
-    }
-    objc2::rc::autoreleasepool(|_| {
-        // SAFETY: a message on the main thread to a live control.
-        unsafe {
-            let _: () = msg_send![field, setStringValue: string(text)];
-        }
-    });
-}
-
-fn new_page() -> Id {
-    let class = AnyClass::get(c"KeySwitchFlippedView").unwrap_or(class!(NSView));
-    // SAFETY: an owned view handed to the tab item, which keeps it.
-    unsafe {
-        let allocated: Id = msg_send![class, alloc];
-        msg_send![allocated, initWithFrame: rect(0.0, 0.0, PAGE_WIDTH, 2000.0)]
-    }
-}
-
-impl Ui {
-    fn setting(&self, path: &str) -> Option<Value> {
-        self.services.settings.get(path)
-    }
-
-    /// One setting: its control and its description; says where the next one starts.
-    fn add_spec(&mut self, page: Id, spec: &SettingSpec, y: f64) -> f64 {
-        let index = self.controls.len();
-        let stored = self.setting(&spec.path);
-        let control: Id;
-        let mut y = y;
-        // SAFETY: messages on the main thread; each control stays alive as a subview of the page.
-        unsafe {
-            match spec.kind {
-                ControlKind::Bool => {
-                    control = msg_send![class!(NSButton), checkboxWithTitle: string(mac_wording(&spec.title)), target: self.target, action: sel!(controlChanged:)];
-                    let _: () = msg_send![control, setButtonType: BUTTON_TYPE_SWITCH];
-                    let on: isize = stored.as_ref().is_some_and(truthy).into();
-                    let _: () = msg_send![control, setState: on];
-                    let _: () = msg_send![control, setFrame: rect(MARGIN, y, PAGE_WIDTH - 2.0 * MARGIN, 22.0)];
-                    y += 24.0;
-                }
-                ControlKind::Choice => {
-                    y += label(page, mac_wording(&spec.title), y, false) + 2.0;
-                    let allocated: Id = msg_send![class!(NSPopUpButton), alloc];
-                    control = msg_send![allocated, initWithFrame: rect(MARGIN, y, 320.0, 26.0), pullsDown: false];
-                    for (_, title) in &spec.choices {
-                        let _: () = msg_send![control, addItemWithTitle: string(title)];
-                    }
-                    let _: () = msg_send![control, selectItemWithTitle: string(&control_text(spec, stored.as_ref()))];
-                    let _: () = msg_send![control, setTarget: self.target];
-                    let _: () = msg_send![control, setAction: sel!(controlChanged:)];
-                    y += 28.0;
-                }
-                ControlKind::Int | ControlKind::Float | ControlKind::Text => {
-                    y += label(page, mac_wording(&spec.title), y, false) + 2.0;
-                    control = msg_send![class!(NSTextField), textFieldWithString: string(&control_text(spec, stored.as_ref()))];
-                    let width = if spec.kind == ControlKind::Text { 320.0 } else { 100.0 };
-                    let _: () = msg_send![control, setFrame: rect(MARGIN, y, width, 24.0)];
-                    let _: () = msg_send![control, setTarget: self.target];
-                    let _: () = msg_send![control, setAction: sel!(controlChanged:)];
-                    let cell: Id = msg_send![control, cell];
-                    let _: () = msg_send![cell, setSendsActionOnEndEditing: true];
-                    y += 26.0;
-                }
-            }
-            let _: () = msg_send![control, setTag: index.bits::<isize>()];
-        }
-        add(page, control);
-        self.controls.push(control);
-        self.specs.push(spec.clone());
-        if !spec.description.is_empty() {
-            y += label(page, &spec.description, y, true);
-        }
-        y + 10.0
-    }
-
-    fn add_specs(&mut self, page: Id, specs: &[SettingSpec], mut y: f64) -> f64 {
-        for spec in specs {
-            y = self.add_spec(page, spec, y);
-        }
-        y
-    }
-
-    fn save_control(&mut self, index: usize) {
-        let (Some(spec), Some(control)) = (self.specs.get(index).cloned(), self.controls.get(index).copied()) else { return };
-        let settings = self.services.settings.clone();
-        let value = objc2::rc::autoreleasepool(|_| {
-            // SAFETY: messages on the main thread to a live control of this window.
-            unsafe {
-                match spec.kind {
-                    ControlKind::Bool => {
-                        let state: isize = msg_send![control, state];
-                        Some(json!(state == 1))
-                    }
-                    ControlKind::Choice => {
-                        let title: Id = msg_send![control, titleOfSelectedItem];
-                        let chosen = choice_value(&spec, &text_of(title));
-                        if let Some(problem) = single_key_conflict(&settings, &spec.path, &chosen) {
-                            // A key the other setting of a lone tap has is not stored: the list takes back what it had,
-                            // and an alert says why once the list has finished with its change.
-                            let _: () = msg_send![control, selectItemWithTitle: string(&control_text(&spec, settings.get(&spec.path).as_ref()))];
-                            alert_later(problem);
-                            None
-                        } else {
-                            Some(json!(chosen))
-                        }
-                    }
-                    ControlKind::Int | ControlKind::Float => {
-                        let shown: Id = msg_send![control, stringValue];
-                        if let Some((value, text)) = parse_number(&spec, &text_of(shown)) {
-                            let _: () = msg_send![control, setStringValue: string(&text)];
-                            Some(value)
-                        } else {
-                            let _: () = msg_send![control, setStringValue: string(&control_text(&spec, settings.get(&spec.path).as_ref()))];
-                            None
-                        }
-                    }
-                    ControlKind::Text => {
-                        let shown: Id = msg_send![control, stringValue];
-                        let text = text_of(shown);
-                        let problem = if is_hotkey_setting(&spec.path) && !text.trim().is_empty() { Hotkey::problem(&text, key_name_exists) } else { None };
-                        if let Some(problem) = problem {
-                            // A hotkey that can never fire is not stored: the field takes back what it had, and an
-                            // alert says why once the field has finished with its change.
-                            let _: () = msg_send![control, setStringValue: string(&control_text(&spec, settings.get(&spec.path).as_ref()))];
-                            alert_later(hotkey_problem_text(&spec.path, &problem));
-                            None
-                        } else {
-                            (!text.trim().is_empty()).then(|| json!(text))
-                        }
-                    }
-                }
-            }
-        });
-        if let Some(value) = value
-            && let Err(error) = settings.set(&spec.path, value, true) {
-                show_error(&format!("Настройка не сохранена: {error}"));
-            }
-    }
-
-    fn refresh_status(&self) {
-        let snapshot = self.services.engine.snapshot();
-        let mut text = format!(
-            "{}\nРаскладка: {}\nИсправлений: {}\n{}",
-            status_line(snapshot.enabled, snapshot.running),
-            ks_config::indicator::layout_label(snapshot.current_group),
-            snapshot.correction_count,
-            // The engine has not started yet, and its last action would say the models are loading long after they have.
-            if awaiting_permission() { PERMISSION_WAIT_STATUS } else { snapshot.last_action.as_str() }
-        );
-        if !snapshot.last_error.is_empty() {
-            text.push_str(&format!("\n{}", snapshot.last_error));
-        }
-        set_label(self.status, &text);
-    }
-
-    fn refresh_exclusions(&self) {
-        set_area(self.applications, &string_list(self.setting("exclusions.applications").as_ref()).join("\n"));
-        set_area(self.words, &string_list(self.setting("exclusions.words").as_ref()).join("\n"));
-    }
-
-    fn refresh_history(&self) {
-        let rows = self.services.history.read(None).unwrap_or_default();
-        let lines: Vec<String> = rows.iter().rev().map(|entry| {
-            let row = history_row(entry);
-            format!("{}  {} → {}  ({})", row[0], row[1], row[2], row[3])
-        }).collect();
-        set_area(self.history, &lines.join("\n"));
-    }
-
-    fn refresh_rules(&self) {
-        let rules = self.services.learning.rules();
-        let mut lines = vec![learning_count_text(rules.len())];
-        lines.extend(rules.iter().map(|rule| rule_row(rule).join("  ·  ")));
-        set_area(self.rules, &lines.join("\n"));
-    }
-
-
-    /// The installed programs, read once when the window is first shown.
-    fn load_catalog(&mut self) {
-        if !self.catalog_items.is_empty() {
-            return;
-        }
-        self.catalog_items = MacApplicationCatalog::default().installed().into_iter().map(|application| (catalog_label(&application.name, &application.identifier), application.identifier)).collect();
-        objc2::rc::autoreleasepool(|_| {
-            for (title, _) in &self.catalog_items {
-                // SAFETY: messages on the main thread to the list of this window.
-                unsafe {
-                    let _: () = msg_send![self.catalog, addItemWithTitle: string(title)];
-                }
-            }
-        });
-    }
-
-    fn add_catalog_application(&self) {
-        // SAFETY: a message on the main thread to the list of this window.
-        let index: isize = unsafe { msg_send![self.catalog, indexOfSelectedItem] };
-        let Some((_, identifier)) = usize::try_from(index).ok().and_then(|index| self.catalog_items.get(index)) else { return };
-        let mut names = string_list(self.setting("exclusions.applications").as_ref());
-        if !names.contains(identifier) {
-            names.push(identifier.clone());
-            if let Err(error) = self.services.settings.set("exclusions.applications", json!(names), true) {
-                show_error(&format!("Исключения не сохранены: {error}"));
-            }
-        }
-    }
-
-    fn save_exclusions(&self) {
-        let lines = |view: Id| -> Vec<String> { area_text(view).lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect() };
-        let settings = &self.services.settings;
-        let saved = settings.set("exclusions.applications", json!(lines(self.applications)), true).and_then(|()| settings.set("exclusions.words", json!(lines(self.words)), true));
-        if let Err(error) = saved {
-            show_error(&format!("Исключения не сохранены: {error}"));
-        }
-    }
-}
-
-/// A box drawing only a frame, around `control` and under it, so that the control keeps its clicks. Autoreleased.
-fn marker_around(control: Id) -> Id {
-    // SAFETY: messages on the main thread; the box stays alive as a subview of the control's page.
-    unsafe {
-        let frame: Rect = msg_send![control, frame];
-        let allocated: Id = msg_send![class!(NSBox), alloc];
-        let marker: Id = msg_send![allocated, initWithFrame: rect(frame.origin.x - HINT_MARKER_INSET_POINTS, frame.origin.y - HINT_MARKER_INSET_POINTS, frame.size.width + 2.0 * HINT_MARKER_INSET_POINTS, frame.size.height + 2.0 * HINT_MARKER_INSET_POINTS)];
-        let _: Id = msg_send![marker, autorelease];
-        let _: () = msg_send![marker, setBoxType: BOX_TYPE_CUSTOM];
-        let _: () = msg_send![marker, setTitlePosition: BOX_TITLE_NONE];
-        let color: Id = msg_send![class!(NSColor), systemOrangeColor];
-        let _: () = msg_send![marker, setBorderColor: color];
-        let _: () = msg_send![marker, setBorderWidth: HINT_MARKER_BORDER_POINTS];
-        let _: () = msg_send![marker, setCornerRadius: HINT_MARKER_CORNER_POINTS];
-        let parent: Id = msg_send![control, superview];
-        let _: () = msg_send![parent, addSubview: marker, positioned: WINDOW_ORDER_BELOW, relativeTo: control];
-        marker
-    }
-}
-
-fn remove_from_page(view: Id) {
-    if !view.is_null() {
-        // SAFETY: a message on the main thread to a live view; its parent gives up its reference.
-        unsafe {
-            let _: () = msg_send![view, removeFromSuperview];
-        }
-    }
-}
-
-/// Moves every view of a page down by `by`, or up when `by` is negative.
-fn shift_views(document: Id, by: f64) {
-    // SAFETY: messages on the main thread to the page and its live subviews.
-    unsafe {
-        let views: Id = msg_send![document, subviews];
-        let count: usize = msg_send![views, count];
-        for index in 0..count {
-            let view: Id = msg_send![views, objectAtIndex: index];
-            let frame: Rect = msg_send![view, frame];
-            let _: () = msg_send![view, setFrameOrigin: Point { x: frame.origin.x, y: frame.origin.y + by }];
-        }
-    }
-}
-
-impl Ui {
-    /// The page in front, if the window is on screen.
-    fn shown_page(&mut self) -> Option<(usize, &'static str)> {
-        objc2::rc::autoreleasepool(|_| {
-            // SAFETY: messages on the main thread to the window this module owns.
-            unsafe {
-                let visible: bool = msg_send![self.window, isVisible];
-                if !visible {
-                    return None;
-                }
-                let item: Id = msg_send![self.tabs, selectedTabViewItem];
-                let identifier: Id = msg_send![item, identifier];
-                let identifier = text_of(identifier);
-                self.pages.iter().position(|page| page.identifier == identifier).map(|index| (index, self.pages[index].identifier))
-            }
-        })
-    }
-
-    fn control_of(&self, path: &str) -> Option<Id> {
-        self.specs.iter().position(|spec| spec.path == path).and_then(|index| self.controls.get(index).copied())
-    }
-
-    /// Takes the page's views down by the card's height and puts the card on top, the control it is about marked.
-    fn add_hint_card(&mut self, index: usize, view: &HintView) {
-        let Some(target) = hint_target() else { return };
-        let Some(document) = self.pages.get(index).map(|page| page.document) else { return };
-        let width = PAGE_WIDTH - 2.0 * MARGIN;
-        let (card, shift, marker) = objc2::rc::autoreleasepool(|_| {
-            let (content, height) = card_view(view, width, page_slot(index.to::<isize>()), target, Some(view.title));
-            let shift = height + MARGIN;
-            shift_views(document, shift);
-            // SAFETY: messages on the main thread to the page; the card stays alive as its subview.
-            let card = unsafe {
-                let allocated: Id = msg_send![class!(NSBox), alloc];
-                let card: Id = msg_send![allocated, initWithFrame: rect(MARGIN, MARGIN, width, height)];
-                let _: Id = msg_send![card, autorelease];
-                let _: () = msg_send![card, setBoxType: BOX_TYPE_CUSTOM];
-                let _: () = msg_send![card, setTitlePosition: BOX_TITLE_NONE];
-                let _: () = msg_send![card, setContentViewMargins: Size { width: 0.0, height: 0.0 }];
-                let color: Id = msg_send![class!(NSColor), controlAccentColor];
-                let _: () = msg_send![card, setBorderColor: color];
-                let _: () = msg_send![card, setCornerRadius: HINT_CARD_CORNER_POINTS];
-                let _: () = msg_send![card, setContentView: content];
-                card
-            };
-            add(document, card);
-            let marker = if let Place::Settings { control: Some(path), .. } = view.place {
-                self.control_of(path).map_or(std::ptr::null_mut(), marker_around)
-            } else {
-                std::ptr::null_mut()
-            };
-            (card, shift, marker)
-        });
-        self.pages[index].height += shift;
-        self.fit_page(index, document);
-        self.cards.push(HintCard { id: view.id, slot: page_slot(index.to::<isize>()), page: index, view: card, marker, shift });
-        // SAFETY: a message on the main thread to the page; the card stands at its top.
-        unsafe {
-            let _: () = msg_send![document, scrollPoint: Point { x: 0.0, y: 0.0 }];
-        }
-    }
-
-    fn fit_page(&self, index: usize, document: Id) {
-        // SAFETY: a message on the main thread to the page.
-        unsafe {
-            let _: () = msg_send![document, setFrameSize: Size { width: PAGE_WIDTH, height: self.pages[index].height }];
-        }
-    }
-
-    fn take_down(&mut self, card: &HintCard) {
-        remove_from_page(card.view);
-        remove_from_page(card.marker);
-        let document = self.pages[card.page].document;
-        shift_views(document, -card.shift);
-        self.pages[card.page].height -= card.shift;
-        self.fit_page(card.page, document);
-    }
-
-    fn unmark(&mut self) {
-        remove_from_page(self.marked);
-        self.marked = std::ptr::null_mut();
-    }
-
-    /// Brings a setting into view and marks it.
-    fn mark_setting(&mut self, path: &str) {
-        self.unmark();
-        let Some(control) = self.control_of(path) else { return };
-        objc2::rc::autoreleasepool(|_| {
-            self.marked = marker_around(control);
-            // SAFETY: messages on the main thread to a live control of this window.
-            unsafe {
-                let bounds: Rect = msg_send![control, bounds];
-                let _: bool = msg_send![control, scrollRectToVisible: bounds];
-            }
-        });
-    }
-}
-
-fn action(tag: isize) {
-    match tag {
-        ACTION_SAVE_EXCLUSIONS => {
-            with_ui(|ui| ui.save_exclusions());
-        }
-        ACTION_ADD_APPLICATION => {
-            with_ui(|ui| ui.add_catalog_application());
-        }
-        ACTION_REFRESH_HISTORY => {
-            with_ui(|ui| ui.refresh_history());
-        }
-        ACTION_OPEN_RELEASES => {
-            let page = with_ui(|ui| ui.release_url.clone()).filter(|url| !url.is_empty()).unwrap_or_else(|| RELEASES_PAGE.to_owned());
-            if let Err(error) = std::process::Command::new("open").arg(page).status() {
-                alert_later(format!("Страница выпусков не открылась: {error}"));
-            }
-        }
-        ACTION_CHECK_UPDATES => {
-            let Some(updates) = with_ui(|ui| ui.services.updates.clone()) else { return };
-            if !updates.check(false, false) {
-                alert_later("Проверка или установка обновления уже идёт".to_owned());
-            }
-        }
-        ACTION_INSTALL_UPDATE => {
-            let Some(updates) = with_ui(|ui| ui.services.updates.clone()) else { return };
-            if !updates.install_available() {
-                alert_later("Сначала проверьте, есть ли новая версия".to_owned());
-            }
-        }
-        ACTION_ADD_RULE => rule_editor(None),
-        ACTION_CLEAR_RULES => {
-            with_ui(|ui| {
-                let _ = ui.services.learning.clear();
-                ui.refresh_rules();
-            });
-        }
-        ACTION_OPEN_LOGS => {
-            let _ = open_path(&data_dir().display().to_string());
-        }
-        ACTION_RESET_SETTINGS => {
-            with_ui(|ui| {
-                if let Err(error) = ui.services.settings.reset() {
-                    show_error(&format!("Настройки не сброшены: {error}"));
-                }
-            });
-        }
-        ACTION_QUIT => quit(),
-        _ => {}
-    }
-}
-
-/// Builds the window, hidden: its pages read the settings now and are shown when asked for.
-pub fn create(services: Arc<Services>) {
-    let Some(target_class) = register_classes() else { return };
-    objc2::rc::autoreleasepool(|_| {
-        // SAFETY: messages on the main thread; the window and the target are kept for the life of the program.
-        unsafe {
-            let allocated: Id = msg_send![target_class, alloc];
-            let target: Id = msg_send![allocated, init];
-            let allocated: Id = msg_send![class!(NSWindow), alloc];
-            let window: Id = msg_send![allocated, initWithContentRect: rect(200.0, 200.0, WINDOW_WIDTH, WINDOW_HEIGHT), styleMask: STYLE_TITLED_CLOSABLE_MINIATURIZABLE, backing: BUFFERED, defer: true];
-            let _: () = msg_send![window, setReleasedWhenClosed: false];
-            let _: () = msg_send![window, setDelegate: target];
-            let _: () = msg_send![window, setTitle: string(&settings_window_title(VERSION))];
-            let allocated: Id = msg_send![class!(NSTabView), alloc];
-            let tabs: Id = msg_send![allocated, initWithFrame: rect(0.0, 0.0, WINDOW_WIDTH, WINDOW_HEIGHT)];
-            let _: () = msg_send![window, setContentView: tabs];
-            let mut ui = Ui {
-                services,
-                window,
-                tabs,
-                target,
-                specs: Vec::new(),
-                controls: Vec::new(),
-                status: std::ptr::null_mut(),
-                catalog: std::ptr::null_mut(),
-                catalog_items: Vec::new(),
-                applications: std::ptr::null_mut(),
-                words: std::ptr::null_mut(),
-                history: std::ptr::null_mut(),
-                rules: std::ptr::null_mut(),
-                prompt: std::ptr::null_mut(),
-                prompt_text: std::ptr::null_mut(),
-                pages: Vec::new(),
-                cards: Vec::new(),
-                marked: std::ptr::null_mut(),
-                update_status: std::ptr::null_mut(),
-                update_version: std::ptr::null_mut(),
-                update_progress: std::ptr::null_mut(),
-                update_check: std::ptr::null_mut(),
-                update_install: std::ptr::null_mut(),
-                update_release: std::ptr::null_mut(),
-                release_url: String::new(),
-            };
-            for (identifier, title) in PAGES {
-                let page = new_page();
-                let height = build_page(&mut ui, identifier, page);
-                let _: () = msg_send![page, setFrame: rect(0.0, 0.0, PAGE_WIDTH, height + MARGIN)];
-                ui.pages.push(PageView { identifier, document: page, height: height + MARGIN });
-                let scroll: Id = msg_send![class!(NSScrollView), new];
-                let _: () = msg_send![scroll, setHasVerticalScroller: true];
-                let _: () = msg_send![scroll, setDocumentView: page];
-                let allocated: Id = msg_send![class!(NSTabViewItem), alloc];
-                let item: Id = msg_send![allocated, initWithIdentifier: string(identifier)];
-                let _: () = msg_send![item, setLabel: string(title)];
-                let _: () = msg_send![item, setView: scroll];
-                let _: () = msg_send![tabs, addTabViewItem: item];
-            }
-            // After the pages: adding them selects them one by one before anything is on screen.
-            let _: () = msg_send![tabs, setDelegate: target];
-            ui.refresh_status();
-            ui.refresh_exclusions();
-            ui.refresh_rules();
-            apply_theme(&ui.services.settings.get("appearance.theme").unwrap_or(Value::Null));
-            UI.with(|slot| *slot.borrow_mut() = Some(ui));
-        }
-    });
-}
-
-/// The shared descriptions call these things by their Windows names.
-fn mac_wording(title: &str) -> &str {
-    match title {
-        "Запускать вместе с Windows" => "Запускать при входе в систему",
-        "Запускать свёрнутым в трей" => "Запускать свёрнутым в строку меню",
-        "Закрывать окно в трей" => "Закрывать окно в строку меню",
-        "Показывать индикатор в области уведомлений" => "Показывать индикатор в строке меню",
-        other => other,
-    }
-}
-
-fn build_page(ui: &mut Ui, identifier: &str, page: Id) -> f64 {
-    let mut y = MARGIN;
-    let target = ui.target;
-    match identifier {
-        "overview" => {
-            // SAFETY: messages on the main thread; the label stays alive as a subview of the page.
-            unsafe {
-                ui.status = msg_send![class!(NSTextField), wrappingLabelWithString: string("")];
-                let _: () = msg_send![ui.status, setFrame: rect(MARGIN, y, PAGE_WIDTH - 2.0 * MARGIN, 90.0)];
-            }
-            add(page, ui.status);
-            y += 100.0;
-            y += label(page, "Проверка в реальном поле: напечатайте ghbdtn, если сейчас раскладка EN, или руддщ, если RU, — после пробела появится «привет» или hello. Раскладку перед проверкой не переключайте: первое слово после ручной смены программа оставляет как набрано.", y, false) + 6.0;
-            // SAFETY: as above.
-            unsafe {
-                let field: Id = msg_send![class!(NSTextField), textFieldWithString: string("")];
-                let _: () = msg_send![field, setFrame: rect(MARGIN, y, PAGE_WIDTH - 2.0 * MARGIN, 26.0)];
-                add(page, field);
-            }
-            y += 36.0;
-        }
-        "autocorrection" => {
-            y = ui.add_specs(page, &autocorrection_settings(), y);
-            y = ui.add_specs(page, &trigger_settings(), y);
-            y = ui.add_specs(page, &application_settings(), y);
-        }
-        "layouts" => y = ui.add_specs(page, &manual_switch_settings(), y),
-        "hotkeys" => y = ui.add_specs(page, &hotkey_settings(), y),
-        "exclusions" => {
-            y += label(page, "В исключённых программах KeySwitch наблюдает раскладку, но не заменяет введённые слова. По одной записи в строке.", y, false) + 6.0;
-            y += label(page, "Программы", y, false) + 2.0;
-            // SAFETY: messages on the main thread; the list stays alive as a subview of the page.
-            unsafe {
-                let allocated: Id = msg_send![class!(NSPopUpButton), alloc];
-                ui.catalog = msg_send![allocated, initWithFrame: rect(MARGIN, y, 400.0, 26.0), pullsDown: false];
-            }
-            add(page, ui.catalog);
-            button(page, target, "Добавить", ACTION_ADD_APPLICATION, MARGIN + 410.0, y, 110.0);
-            y += 32.0;
-            ui.applications = text_area(page, y, 140.0, true);
-            y += 150.0;
-            y += label(page, "Слова", y, false) + 2.0;
-            ui.words = text_area(page, y, 120.0, true);
-            y += 130.0;
-            button(page, target, "Сохранить", ACTION_SAVE_EXCLUSIONS, MARGIN, y, 140.0);
-            y += 36.0;
-        }
-        "appearance" => y = ui.add_specs(page, &system_settings(), y),
-        "history" => {
-            button(page, target, "Обновить", ACTION_REFRESH_HISTORY, MARGIN, y, 140.0);
-            y += 36.0;
-            ui.history = text_area(page, y, 440.0, false);
-            y += 450.0;
-        }
-        "updates" => {
-            y += label(page, &format!("Установлена версия {VERSION}"), y, false) + 6.0;
-            ui.update_status = changing_label(page, y, 36.0, false);
-            y += 40.0;
-            ui.update_version = changing_label(page, y, 18.0, false);
-            y += 20.0;
-            ui.update_progress = changing_label(page, y, 18.0, true);
-            y += 26.0;
-            y = ui.add_specs(page, &mac_update_settings(), y);
-            ui.update_check = button(page, target, "Проверить сейчас", ACTION_CHECK_UPDATES, MARGIN, y, 170.0);
-            ui.update_install = button(page, target, "Установить сейчас", ACTION_INSTALL_UPDATE, MARGIN + 180.0, y, 170.0);
-            ui.update_release = button(page, target, "Открыть страницу выпуска", ACTION_OPEN_RELEASES, MARGIN + 360.0, y, 230.0);
-            y += 40.0;
-            y += label(page, UPDATES_NOTE, y, true) + 10.0;
-        }
-        "maintenance" => {
-            y += label(page, "Правила переключения", y, false) + 4.0;
-            ui.rules = text_area(page, y, 150.0, false);
-            y += 160.0;
-            button(page, target, "Добавить…", ACTION_ADD_RULE, MARGIN, y, 140.0);
-            button(page, target, "Удалить все", ACTION_CLEAR_RULES, MARGIN + 150.0, y, 140.0);
-            y += 40.0;
-            y = ui.add_specs(page, &rule_settings(), y);
-            y = ui.add_specs(page, &diagnostic_settings(), y);
-            button(page, target, "Открыть папку журнала", ACTION_OPEN_LOGS, MARGIN, y, 200.0);
-            button(page, target, "Сбросить настройки", ACTION_RESET_SETTINGS, MARGIN + 210.0, y, 180.0);
-            y += 36.0;
-        }
-        _ => {
-            y += label(page, &format!("KeySwitch {VERSION}"), y, false) + 6.0;
-            y += label(page, "Локальная автоматическая замена раскладки EN/RU. Набранный текст никуда не отправляется.", y, false) + 6.0;
-            y += label(page, &format!("Данные: {}", data_dir().display()), y, true) + 10.0;
-            button(page, target, "Выйти из KeySwitch", ACTION_QUIT, MARGIN, y, 200.0);
-            y += 36.0;
-        }
-    }
-    y
-}
-
-/// Shows the window, on a page when one is named.
-pub fn show(page: Option<&'static str>) {
-    let opened = with_ui(|ui| {
-        // SAFETY: a message on the main thread to the window this module owns.
-        let was_visible: bool = unsafe { msg_send![ui.window, isVisible] };
-        objc2::rc::autoreleasepool(|_| {
-            // SAFETY: messages on the main thread to the window this module owns.
-            unsafe {
-                if let Some(page) = page {
-                    let _: () = msg_send![ui.tabs, selectTabViewItemWithIdentifier: string(page)];
-                }
-                let application: Id = msg_send![class!(NSApplication), sharedApplication];
-                let _: () = msg_send![application, activateIgnoringOtherApps: true];
-                let _: () = msg_send![ui.window, center];
-                let _: () = msg_send![ui.window, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
-            }
-        });
-        ui.refresh_status();
-        ui.refresh_history();
-        ui.refresh_rules();
-        ui.load_catalog();
-        !was_visible
-    });
-    if opened == Some(true) {
-        desktop_app::hints_settings_opened();
-    }
-    run_on_main(Box::new(show_page_card));
-}
-
-/// The window on `page`, with the setting a hint is about brought into view and marked.
-pub fn show_setting(page: &'static str, setting: Option<&'static str>) {
-    show(Some(page));
-    if let Some(setting) = setting {
-        with_ui(|ui| ui.mark_setting(setting));
-    }
-}
-
-/// The card of the page in front, when the hints have one for it: it counts as shown once asked for, so only a page the
-/// user is looking at asks.
-fn show_page_card() {
-    let Some((index, identifier)) = with_ui(Ui::shown_page).flatten() else { return };
-    let Some(card) = settings_page(identifier).and_then(desktop_app::hint_card) else { return };
-    with_ui(|ui| ui.add_hint_card(index, &card));
-}
-
-/// Takes down the card of hint `id`, if a page shows it.
-pub fn remove_hint_card(id: &str) {
-    with_ui(|ui| {
-        if let Some(position) = ui.cards.iter().position(|card| card.id == id) {
-            let card = ui.cards.remove(position);
-            ui.take_down(&card);
-        }
-    });
-}
-
-/// Takes down every card: the window closed, or the hints were turned off.
-pub fn remove_hint_cards() {
-    with_ui(|ui| {
-        for card in std::mem::take(&mut ui.cards) {
-            ui.take_down(&card);
-        }
-        ui.unmark();
-    });
-}
-
-/// The hint on the card of a button's `slot`.
 #[must_use]
-pub fn hint_card_id(slot: isize) -> Option<&'static str> {
-    with_ui(|ui| ui.cards.iter().find(|card| card.slot == slot).map(|card| card.id)).flatten()
-}
-
-/// The program's windows in the chosen appearance; "system" leaves it to macOS.
-fn apply_theme(theme: &Value) {
-    let name = match theme.as_str() {
-        Some("light") => Some("NSAppearanceNameAqua"),
-        Some("dark") => Some("NSAppearanceNameDarkAqua"),
-        _ => None,
-    };
-    objc2::rc::autoreleasepool(|_| {
-        // SAFETY: messages on the main thread; a nil appearance means the system's.
-        unsafe {
-            let appearance: Id = match name {
-                Some(name) => msg_send![class!(NSAppearance), appearanceNamed: string(name)],
-                None => std::ptr::null_mut(),
-            };
-            let application: Id = msg_send![class!(NSApplication), sharedApplication];
-            let _: () = msg_send![application, setAppearance: appearance];
-        }
-    });
-}
-
-/// A setting changed elsewhere (the menu bar item, a reset) shows in its control.
-pub fn apply_setting(path: &str, value: &Value) {
+pub fn is_open() -> bool {
     with_ui(|ui| {
-        for (spec, control) in ui.specs.iter().zip(ui.controls.iter().copied()) {
-            if path != "*" && spec.path != path {
-                continue;
-            }
-            let stored = if path == "*" { ui.services.settings.get(&spec.path) } else { Some(value.clone()) };
-            // SAFETY: messages on the main thread to a live control of this window.
-            unsafe {
-                match spec.kind {
-                    ControlKind::Bool => {
-                        let on: isize = stored.as_ref().is_some_and(truthy).into();
-                        let _: () = msg_send![control, setState: on];
-                    }
-                    ControlKind::Choice => {
-                        let _: () = msg_send![control, selectItemWithTitle: string(&control_text(spec, stored.as_ref()))];
-                    }
-                    ControlKind::Int | ControlKind::Float | ControlKind::Text => {
-                        let _: () = msg_send![control, setStringValue: string(&control_text(spec, stored.as_ref()))];
-                    }
-                }
-            }
-        }
-        if path == "*" || path.starts_with("exclusions.") {
-            ui.refresh_exclusions();
-        }
-        if path == "*" || path == "appearance.theme" {
-            apply_theme(&ui.services.settings.get("appearance.theme").unwrap_or(Value::Null));
-        }
-    });
-}
-
-pub fn refresh_history() {
-    with_ui(|ui| ui.refresh_history());
-}
-
-/// The Updates page shows what the update manager says now.
-pub fn apply_update_snapshot(snapshot: &UpdateSnapshot) {
-    let view = update_view(snapshot);
-    with_ui(|ui| {
-        set_label(ui.update_status, &view.status);
-        set_label(ui.update_version, &view.version);
-        set_label(ui.update_progress, &view.progress);
-        set_enabled(ui.update_check, view.check_enabled);
-        set_enabled(ui.update_install, view.install_enabled);
-        set_enabled(ui.update_release, true);
-        ui.release_url.clone_from(&snapshot.release_url);
-    });
-}
-
-/// Whether the settings window is on screen: the program an update starts shows it again.
-#[must_use]
-pub fn window_shown() -> bool {
-    with_ui(|ui| {
-        // SAFETY: a message on the main thread to the window this module owns.
-        let visible: bool = unsafe { msg_send![ui.window, isVisible] };
-        visible
+        // SAFETY: queries window visibility on the main thread.
+        unsafe { msg_send![ui.window, isVisible] }
     })
     .unwrap_or(false)
 }
 
-pub fn refresh_status() {
-    with_ui(|ui| ui.refresh_status());
-}
-
-pub fn show_error(message: &str) {
-    alert("KeySwitch", message);
-}
-
-fn alert(title: &str, message: &str) {
-    objc2::rc::autoreleasepool(|_| {
-        // SAFETY: an alert run modally on the main thread.
-        unsafe {
-            let alert: Id = msg_send![class!(NSAlert), new];
-            let _: () = msg_send![alert, setMessageText: string(title)];
-            let _: () = msg_send![alert, setInformativeText: string(message)];
-            let _: isize = msg_send![alert, runModal];
-            let _: () = msg_send![alert, release];
-        }
-    });
-}
-
-/// The learning prompt: a panel that takes no focus, because Enter and Esc reach the engine, not the panel.
-pub fn learning_prompt(prompt: Option<&LearningPrompt>) {
-    with_ui(|ui| {
+pub fn close() {
+    let window = UI.with(|slot| slot.borrow_mut().take().map(|ui| ui.window));
+    if let Some(window) = window {
         objc2::rc::autoreleasepool(|_| {
-            // SAFETY: messages on the main thread to the panel this module owns.
+            // SAFETY: closes owned NSWindow on the main thread.
             unsafe {
-                if ui.prompt.is_null() {
-                    let allocated: Id = msg_send![class!(NSPanel), alloc];
-                    ui.prompt = msg_send![allocated, initWithContentRect: rect(0.0, 0.0, 420.0, 90.0), styleMask: (1u64 | STYLE_PANEL_NONACTIVATING), backing: BUFFERED, defer: true];
-                    let _: () = msg_send![ui.prompt, setReleasedWhenClosed: false];
-                    let _: () = msg_send![ui.prompt, setLevel: WINDOW_LEVEL_FLOATING];
-                    let _: () = msg_send![ui.prompt, setTitle: string("KeySwitch")];
-                    ui.prompt_text = msg_send![class!(NSTextField), wrappingLabelWithString: string("")];
-                    let _: () = msg_send![ui.prompt_text, setFrame: rect(12.0, 10.0, 396.0, 70.0)];
-                    let content: Id = msg_send![ui.prompt, contentView];
-                    let _: () = msg_send![content, addSubview: ui.prompt_text];
-                }
-                match prompt {
-                    Some(prompt) => {
-                        let text = format!("Добавить правило переключения?\n{}\nEnter — да, Esc — нет", prompt_word_line(prompt));
-                        let _: () = msg_send![ui.prompt_text, setStringValue: string(&text)];
-                        let _: () = msg_send![ui.prompt, center];
-                        let _: () = msg_send![ui.prompt, orderFrontRegardless];
-                    }
-                    None => {
-                        let _: () = msg_send![ui.prompt, orderOut: std::ptr::null_mut::<AnyObject>()];
-                    }
-                }
+                let _: () = msg_send![window, close];
+                let _: () = msg_send![window, release];
             }
         });
-    });
+    }
 }
 
-/// The rule editor: an alert with the pattern, the condition and the action.
-pub fn rule_editor(prompt: Option<&LearningPrompt>) {
-    let Some(engine) = with_ui(|ui| ui.services.engine.clone()) else { return };
-    let mut draft = prompt.map_or_else(RuleDraft::default, draft_from_prompt);
-    engine.set_rule_editor_open(true);
+pub fn refresh() {
+    let needs_rebuild = with_ui(|ui| {
+        let cfg = ui.services.settings.snapshot();
+        let lang = UiLang::from_code(&cfg.language);
+        if lang != ui.current_lang {
+            return true;
+        }
+        ui.sync_controls();
+        false
+    });
+    if needs_rebuild == Some(true) {
+        let services = with_ui(|ui| ui.services.clone());
+        if let Some(services) = services {
+            close();
+            show(&services);
+        }
+    }
+}
+
+pub fn update_updates_view(snapshot: &UpdateSnapshot) {
+    with_ui(|ui| ui.apply_update_snapshot(snapshot));
+}
+
+extern "C-unwind" fn action_fired(_this: &AnyObject, _selector: Sel, sender: *mut AnyObject) {
+    // SAFETY: sender is the NSControl passed by AppKit during this callback.
+    let tag: isize = unsafe { msg_send![sender, tag] };
+    run_on_main(Box::new(move || {
+        with_ui(|ui| ui.handle_action(tag));
+    }));
+}
+
+fn target_class() -> &'static AnyClass {
+    if let Some(existing) = AnyClass::get(c"KeySwitchUASettingsTarget") {
+        return existing;
+    }
+    let mut builder = ClassBuilder::new(c"KeySwitchUASettingsTarget", class!(NSObject)).expect("settings target class");
+    // SAFETY: matches Objective-C action signature.
+    unsafe {
+        builder.add_method(sel!(keySwitchAction:), {
+            let method: extern "C-unwind" fn(_, _, _) = action_fired;
+            method
+        });
+    }
+    builder.register()
+}
+
+fn make_label(frame: Rect, text: &str, bold: bool, size: f64) -> Id {
+    // SAFETY: creates an NSTextField configured as a static label on the main thread.
+    unsafe {
+        let alloc: Id = msg_send![class!(NSTextField), alloc];
+        let label: Id = msg_send![alloc, initWithFrame: frame];
+        let _: () = msg_send![label, setStringValue: string(text)];
+        let _: () = msg_send![label, setBezeled: false];
+        let _: () = msg_send![label, setDrawsBackground: false];
+        let _: () = msg_send![label, setEditable: false];
+        let _: () = msg_send![label, setSelectable: false];
+        let font: Id = if bold {
+            msg_send![class!(NSFont), boldSystemFontOfSize: size]
+        } else {
+            msg_send![class!(NSFont), systemFontOfSize: size]
+        };
+        let _: () = msg_send![label, setFont: font];
+        label
+    }
+}
+
+fn make_button(frame: Rect, title: &str, tag: isize, target: Id) -> Id {
+    // SAFETY: creates a standard push NSButton on the main thread.
+    unsafe {
+        let alloc: Id = msg_send![class!(NSButton), alloc];
+        let btn: Id = msg_send![alloc, initWithFrame: frame];
+        let _: () = msg_send![btn, setTitle: string(title)];
+        let _: () = msg_send![btn, setBezelStyle: BEZEL_ROUNDED];
+        let _: () = msg_send![btn, setTag: tag];
+        let _: () = msg_send![btn, setTarget: target];
+        let _: () = msg_send![btn, setAction: sel!(keySwitchAction:)];
+        btn
+    }
+}
+
+fn make_checkbox(frame: Rect, title: &str, tag: isize, target: Id) -> Id {
+    // SAFETY: creates a checkbox NSButton on the main thread.
+    unsafe {
+        let alloc: Id = msg_send![class!(NSButton), alloc];
+        let btn: Id = msg_send![alloc, initWithFrame: frame];
+        let _: () = msg_send![btn, setButtonType: BUTTON_TYPE_SWITCH];
+        let _: () = msg_send![btn, setTitle: string(title)];
+        let _: () = msg_send![btn, setTag: tag];
+        let _: () = msg_send![btn, setTarget: target];
+        let _: () = msg_send![btn, setAction: sel!(keySwitchAction:)];
+        btn
+    }
+}
+
+fn make_popup(frame: Rect, items: &[&str], tag: isize, target: Id) -> Id {
+    // SAFETY: creates an NSPopUpButton on the main thread.
+    unsafe {
+        let alloc: Id = msg_send![class!(NSPopUpButton), alloc];
+        let popup: Id = msg_send![alloc, initWithFrame: frame, pullsDown: false];
+        for item in items {
+            let _: () = msg_send![popup, addItemWithTitle: string(item)];
+        }
+        let _: () = msg_send![popup, setTag: tag];
+        let _: () = msg_send![popup, setTarget: target];
+        let _: () = msg_send![popup, setAction: sel!(keySwitchAction:)];
+        popup
+    }
+}
+
+pub fn show(services: &Arc<Services>) {
+    if is_open() {
+        with_ui(|ui| {
+            ui.sync_controls();
+            // SAFETY: brings existing window to front on main thread.
+            unsafe {
+                let app: Id = msg_send![class!(NSApplication), sharedApplication];
+                let _: () = msg_send![app, activateIgnoringOtherApps: true];
+                let _: () = msg_send![ui.window, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+            }
+        });
+        return;
+    }
+
     objc2::rc::autoreleasepool(|_| {
-        // SAFETY: an alert run modally on the main thread with its accessory view; each is released or autoreleased here.
+        let cfg = services.settings.snapshot();
+        let lang = UiLang::from_code(&cfg.language);
+        let s = strings(lang);
+        let cls = target_class();
+
+        // SAFETY: constructs and displays native AppKit NSWindow on the main thread.
         unsafe {
-            let alert: Id = msg_send![class!(NSAlert), new];
-            let _: () = msg_send![alert, setMessageText: string("Правило переключения")];
-            let hint = layout_hint(&draft);
-            let _: () = msg_send![alert, setInformativeText: string(if hint.is_empty() { "Сочетание букв, как оно набирается" } else { &hint })];
-            let box_view: Id = msg_send![class!(NSView), new];
-            let _: () = msg_send![box_view, setFrame: rect(0.0, 0.0, 340.0, 96.0)];
-            let field: Id = msg_send![class!(NSTextField), textFieldWithString: string(&draft.pattern)];
-            let _: () = msg_send![field, setFrame: rect(0.0, 68.0, 340.0, 24.0)];
-            let allocated: Id = msg_send![class!(NSPopUpButton), alloc];
-            let condition: Id = msg_send![allocated, initWithFrame: rect(0.0, 34.0, 340.0, 26.0), pullsDown: false];
-            let matches = [RuleMatch::Exact, RuleMatch::Prefix, RuleMatch::Contains];
-            for item in matches {
-                let _: () = msg_send![condition, addItemWithTitle: string(ks_engine::rule_editor::match_label(item))];
+            let t_alloc: Id = msg_send![cls, alloc];
+            let target: Id = msg_send![t_alloc, init];
+
+            let w_alloc: Id = msg_send![class!(NSWindow), alloc];
+            let window: Id = msg_send![
+                w_alloc,
+                initWithContentRect: rect(200.0, 200.0, WINDOW_WIDTH, WINDOW_HEIGHT),
+                styleMask: STYLE_TITLED_CLOSABLE_MINIATURIZABLE,
+                backing: BUFFERED,
+                defer: false
+            ];
+            let _: () = msg_send![window, setReleasedWhenClosed: false];
+            let _: () = msg_send![window, setTitle: string(s.window_title)];
+            let _: () = msg_send![window, center];
+            let content: Id = msg_send![window, contentView];
+
+            let mut y = WINDOW_HEIGHT - 38.0;
+            let title = make_label(rect(20.0, y, WINDOW_WIDTH - 40.0, 24.0), s.app_name, true, 16.0);
+            let _: () = msg_send![content, addSubview: title];
+            y -= 20.0;
+            let subtitle = make_label(rect(20.0, y, WINDOW_WIDTH - 40.0, 18.0), s.subtitle, false, 11.5);
+            let _: () = msg_send![content, addSubview: subtitle];
+
+            if awaiting_permission() {
+                y -= 40.0;
+                let perm = make_label(rect(20.0, y + 12.0, WINDOW_WIDTH - 40.0, 28.0), s.permission_banner, true, 11.5);
+                let _: () = msg_send![content, addSubview: perm];
+                y -= 24.0;
+                let perm_btn = make_button(rect(20.0, y, 280.0, 26.0), s.tray_open_accessibility, TAG_OPEN_ACCESSIBILITY, target);
+                let _: () = msg_send![content, addSubview: perm_btn];
             }
-            let selected = matches.iter().position(|item| *item == draft.r#match).unwrap_or(0).bits::<isize>();
-            let _: () = msg_send![condition, selectItemAtIndex: selected];
-            let allocated: Id = msg_send![class!(NSPopUpButton), alloc];
-            let choice: Id = msg_send![allocated, initWithFrame: rect(0.0, 0.0, 340.0, 26.0), pullsDown: false];
-            let actions = [RuleAction::Convert, RuleAction::Keep];
-            for item in actions {
-                let _: () = msg_send![choice, addItemWithTitle: string(ks_engine::rule_editor::action_label(item))];
+
+            // Language row
+            y -= 38.0;
+            let lang_lbl = make_label(rect(20.0, y + 3.0, 200.0, 20.0), s.language_label, true, 12.5);
+            let _: () = msg_send![content, addSubview: lang_lbl];
+            let lang_titles: Vec<&str> = LANGUAGE_CHOICES.iter().map(|(_, label)| *label).collect();
+            let lang_popup = make_popup(rect(225.0, y, 275.0, 26.0), &lang_titles, TAG_LANGUAGE, target);
+            let _: () = msg_send![content, addSubview: lang_popup];
+
+            // Trigger mode row
+            y -= 36.0;
+            let trig_lbl = make_label(rect(20.0, y + 3.0, 200.0, 20.0), s.trigger_label, true, 12.5);
+            let _: () = msg_send![content, addSubview: trig_lbl];
+            let triggers = trigger_choices(lang);
+            let trig_titles: Vec<&str> = triggers.iter().map(|(_, label)| *label).collect();
+            let trigger_popup = make_popup(rect(225.0, y, 275.0, 26.0), &trig_titles, TAG_TRIGGER, target);
+            let _: () = msg_send![content, addSubview: trigger_popup];
+
+            // Custom hotkey row
+            y -= 34.0;
+            let hk_lbl = make_label(rect(20.0, y + 3.0, 200.0, 20.0), s.custom_hotkey_label, false, 12.0);
+            let _: () = msg_send![content, addSubview: hk_lbl];
+            let hk_alloc: Id = msg_send![class!(NSTextField), alloc];
+            let hotkey_field: Id = msg_send![hk_alloc, initWithFrame: rect(225.0, y, 175.0, 24.0)];
+            let _: () = msg_send![hotkey_field, setPlaceholderString: string(s.custom_hotkey_placeholder)];
+            let _: () = msg_send![content, addSubview: hotkey_field];
+            let hotkey_apply_btn = make_button(rect(408.0, y - 2.0, 92.0, 28.0), s.apply_button, TAG_APPLY_HOTKEY, target);
+            let _: () = msg_send![content, addSubview: hotkey_apply_btn];
+
+            // Checkboxes: Enabled + Autostart
+            y -= 34.0;
+            let enabled_check = make_checkbox(rect(20.0, y, 220.0, 22.0), s.enabled_label, TAG_ENABLED, target);
+            let _: () = msg_send![content, addSubview: enabled_check];
+            let autostart_check = make_checkbox(rect(240.0, y, 260.0, 22.0), s.autostart_label, TAG_AUTOSTART, target);
+            let _: () = msg_send![content, addSubview: autostart_check];
+
+            // Exclusions section
+            y -= 34.0;
+            let ex_lbl = make_label(rect(20.0, y, WINDOW_WIDTH - 40.0, 20.0), s.exclusions_label, true, 12.5);
+            let _: () = msg_send![content, addSubview: ex_lbl];
+            y -= 18.0;
+            let ex_hint = make_label(rect(20.0, y, WINDOW_WIDTH - 40.0, 18.0), s.exclusions_hint, false, 11.0);
+            let _: () = msg_send![content, addSubview: ex_hint];
+
+            y -= 32.0;
+            let installed = MacApplicationCatalog::default().installed();
+            let mut catalog_items: Vec<(String, String)> = Vec::new();
+            let mut picker_titles: Vec<String> = vec![s.app_picker_placeholder.to_owned()];
+            for app_item in installed {
+                picker_titles.push(format!("{} ({})", app_item.name, app_item.identifier));
+                catalog_items.push((app_item.identifier, app_item.name));
             }
-            let selected = actions.iter().position(|item| *item == draft.action).unwrap_or(0).bits::<isize>();
-            let _: () = msg_send![choice, selectItemAtIndex: selected];
-            for view in [field, condition, choice] {
-                let _: () = msg_send![box_view, addSubview: view];
-            }
-            let _: () = msg_send![alert, setAccessoryView: box_view];
-            let _: Id = msg_send![alert, addButtonWithTitle: string("OK")];
-            let _: Id = msg_send![alert, addButtonWithTitle: string("Отмена")];
-            let application: Id = msg_send![class!(NSApplication), sharedApplication];
-            let _: () = msg_send![application, activateIgnoringOtherApps: true];
-            let answer: isize = msg_send![alert, runModal];
-            // NSAlertFirstButtonReturn.
-            if answer == 1000 {
-                let pattern: Id = msg_send![field, stringValue];
-                draft.pattern = text_of(pattern);
-                let index: isize = msg_send![condition, indexOfSelectedItem];
-                draft.r#match = matches[index.max(0).bits::<usize>()];
-                let index: isize = msg_send![choice, indexOfSelectedItem];
-                draft.action = actions[index.max(0).bits::<usize>()];
-                match build_rule(&draft) {
-                    Ok(rule) => {
-                        if let Err(error) = engine.add_learning_rule(rule, draft.editing.as_ref(), &draft.application) {
-                            alert_later(format!("Правило не сохранено: {error}"));
-                        }
-                    }
-                    Err(error) => alert_later(error.to_string()),
-                }
-            }
-            let _: () = msg_send![alert, release];
+            let picker_refs: Vec<&str> = picker_titles.iter().map(String::as_str).collect();
+            let app_picker = make_popup(rect(20.0, y, 370.0, 26.0), &picker_refs, 0, target);
+            let _: () = msg_send![content, addSubview: app_picker];
+            let add_btn = make_button(rect(398.0, y - 1.0, 102.0, 28.0), s.add_button, TAG_ADD_APP, target);
+            let _: () = msg_send![content, addSubview: add_btn];
+
+            y -= 92.0;
+            let scroll_alloc: Id = msg_send![class!(NSScrollView), alloc];
+            let scroll: Id = msg_send![scroll_alloc, initWithFrame: rect(20.0, y, WINDOW_WIDTH - 40.0, 84.0)];
+            let _: () = msg_send![scroll, setHasVerticalScroller: true];
+            let _: () = msg_send![scroll, setBorderType: 2isize];
+            let tv_alloc: Id = msg_send![class!(NSTextView), alloc];
+            let exclusions_text: Id = msg_send![tv_alloc, initWithFrame: rect(0.0, 0.0, WINDOW_WIDTH - 56.0, 80.0)];
+            let _: () = msg_send![scroll, setDocumentView: exclusions_text];
+            let _: () = msg_send![content, addSubview: scroll];
+
+            y -= 32.0;
+            let save_ex_btn = make_button(rect(20.0, y, 190.0, 28.0), s.save_exclusions_button, TAG_SAVE_EXCLUSIONS, target);
+            let _: () = msg_send![content, addSubview: save_ex_btn];
+
+            // Updates section (manual-only)
+            y -= 36.0;
+            let upd_title = format!("{} ({} {VERSION})", s.updates_label, s.version_prefix);
+            let upd_lbl = make_label(rect(20.0, y, WINDOW_WIDTH - 40.0, 20.0), &upd_title, true, 12.5);
+            let _: () = msg_send![content, addSubview: upd_lbl];
+            y -= 18.0;
+            let priv_lbl = make_label(rect(20.0, y, WINDOW_WIDTH - 40.0, 18.0), s.updates_privacy_note, false, 10.5);
+            let _: () = msg_send![content, addSubview: priv_lbl];
+            y -= 24.0;
+            let update_status_label = make_label(rect(20.0, y, WINDOW_WIDTH - 40.0, 20.0), s.update_idle, false, 12.0);
+            let _: () = msg_send![content, addSubview: update_status_label];
+            y -= 32.0;
+            let update_check_btn = make_button(rect(20.0, y, 210.0, 28.0), s.check_updates_button, TAG_CHECK_UPDATES, target);
+            let _: () = msg_send![content, addSubview: update_check_btn];
+            let update_install_btn = make_button(rect(240.0, y, 220.0, 28.0), s.install_update_button, TAG_INSTALL_UPDATE, target);
+            let _: () = msg_send![update_install_btn, setHidden: true];
+            let _: () = msg_send![content, addSubview: update_install_btn];
+
+            // Footer
+            let status_label = make_label(rect(20.0, 16.0, 320.0, 20.0), "", false, 11.5);
+            let _: () = msg_send![content, addSubview: status_label];
+            let quit_btn = make_button(rect(WINDOW_WIDTH - 170.0, 12.0, 150.0, 28.0), s.quit_button, TAG_QUIT, target);
+            let _: () = msg_send![content, addSubview: quit_btn];
+
+            let ui = Ui {
+                services: Arc::clone(services),
+                window,
+                target,
+                lang_popup,
+                trigger_popup,
+                hotkey_field,
+                hotkey_apply_btn,
+                autostart_check,
+                enabled_check,
+                app_picker,
+                catalog_items,
+                exclusions_text,
+                update_status_label,
+                update_check_btn,
+                update_install_btn,
+                status_label,
+                current_lang: lang,
+            };
+            ui.sync_controls();
+            let snap = services.updates.snapshot();
+            ui.apply_update_snapshot(&snap);
+
+            UI.with(|slot| *slot.borrow_mut() = Some(ui));
+
+            let app: Id = msg_send![class!(NSApplication), sharedApplication];
+            let _: () = msg_send![app, activateIgnoringOtherApps: true];
+            let _: () = msg_send![window, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
         }
     });
-    engine.set_rule_editor_open(false);
-    with_ui(|ui| ui.refresh_rules());
 }
 
-fn alert_later(message: String) {
-    run_on_main(Box::new(move || show_error(&message)));
+impl Ui {
+    fn sync_controls(&self) {
+        let cfg = self.services.settings.snapshot();
+        let lang_idx = LANGUAGE_CHOICES.iter().position(|(code, _)| *code == cfg.language).unwrap_or(0);
+        let trig_list = trigger_choices(self.current_lang);
+        let trig_idx = trig_list.iter().position(|(code, _)| *code == cfg.convert_mode).unwrap_or(0);
+        let is_custom = cfg.convert_mode == MODE_CUSTOM;
+        let excl_joined = cfg.excluded_applications.join("\n");
+
+        // SAFETY: updates owned AppKit controls on the main thread.
+        unsafe {
+            let _: () = msg_send![self.lang_popup, selectItemAtIndex: lang_idx.bits::<isize>()];
+            let _: () = msg_send![self.trigger_popup, selectItemAtIndex: trig_idx.bits::<isize>()];
+            let _: () = msg_send![self.hotkey_field, setStringValue: string(&cfg.convert_hotkey)];
+            let _: () = msg_send![self.hotkey_field, setEnabled: is_custom];
+            let _: () = msg_send![self.hotkey_apply_btn, setEnabled: is_custom];
+            let _: () = msg_send![self.enabled_check, setState: isize::from(cfg.enabled)];
+            let _: () = msg_send![self.autostart_check, setState: isize::from(cfg.autostart)];
+            let _: () = msg_send![self.exclusions_text, setString: string(&excl_joined)];
+        }
+    }
+
+    fn apply_update_snapshot(&self, snapshot: &UpdateSnapshot) {
+        let view = update_view(snapshot, self.current_lang, true);
+        // SAFETY: updates update controls on main thread.
+        unsafe {
+            let _: () = msg_send![self.update_status_label, setStringValue: string(&view.status_text)];
+            let _: () = msg_send![self.update_check_btn, setEnabled: view.check_enabled];
+            let _: () = msg_send![self.update_install_btn, setHidden: !view.show_install];
+            let _: () = msg_send![self.update_install_btn, setEnabled: view.install_enabled];
+        }
+    }
+
+    fn set_status(&self, text: &str) {
+        // SAFETY: sets label text on main thread.
+        unsafe {
+            let _: () = msg_send![self.status_label, setStringValue: string(text)];
+        }
+    }
+
+    fn handle_action(&mut self, tag: isize) {
+        let s = strings(self.current_lang);
+        match tag {
+            TAG_LANGUAGE => {
+                // SAFETY: reads selected popup index on main thread.
+                let idx: isize = unsafe { msg_send![self.lang_popup, indexOfSelectedItem] };
+                if let Some((code, _)) = usize::try_from(idx).ok().and_then(|i| LANGUAGE_CHOICES.get(i)) {
+                    let code = (*code).to_owned();
+                    let _ = self.services.settings.update(|cfg| cfg.language = code);
+                }
+            }
+            TAG_TRIGGER => {
+                // SAFETY: reads selected trigger index on main thread.
+                let idx: isize = unsafe { msg_send![self.trigger_popup, indexOfSelectedItem] };
+                let list = trigger_choices(self.current_lang);
+                if let Some((code, _)) = usize::try_from(idx).ok().and_then(|i| list.get(i)) {
+                    let code = (*code).to_owned();
+                    let _ = self.services.settings.update(|cfg| cfg.convert_mode = code);
+                    self.sync_controls();
+                    self.set_status(s.saved_status);
+                }
+            }
+            TAG_APPLY_HOTKEY => {
+                // SAFETY: reads NSTextField string on main thread.
+                let raw = unsafe {
+                    let val: Id = msg_send![self.hotkey_field, stringValue];
+                    text_of(val)
+                };
+                match Hotkey::validate(&raw, &key_name_exists) {
+                    Ok(_) => {
+                        let _ = self.services.settings.update(|cfg| {
+                            MODE_CUSTOM.clone_into(&mut cfg.convert_mode);
+                            raw.trim().clone_into(&mut cfg.convert_hotkey);
+                        });
+                        self.set_status(s.saved_status);
+                    }
+                    Err(problem) => self.set_status(hotkey_problem_text(self.current_lang, problem)),
+                }
+            }
+            TAG_ENABLED => {
+                // SAFETY: reads checkbox state on main thread.
+                let state: isize = unsafe { msg_send![self.enabled_check, state] };
+                self.services.engine.set_enabled(state != 0);
+                self.set_status(s.saved_status);
+            }
+            TAG_AUTOSTART => {
+                // SAFETY: reads checkbox state on main thread.
+                let state: isize = unsafe { msg_send![self.autostart_check, state] };
+                let on = state != 0;
+                match sync_autostart(on) {
+                    Ok(()) => {
+                        let _ = self.services.settings.update(|cfg| cfg.autostart = on);
+                        self.set_status(s.saved_status);
+                    }
+                    Err(err) => {
+                        self.set_status(&err);
+                        self.sync_controls();
+                    }
+                }
+            }
+            TAG_ADD_APP => {
+                // SAFETY: reads app picker selection on main thread.
+                let idx: isize = unsafe { msg_send![self.app_picker, indexOfSelectedItem] };
+                if let Some(item_idx) = usize::try_from(idx).ok().and_then(|i| i.checked_sub(1))
+                    && let Some((ident, _)) = self.catalog_items.get(item_idx)
+                {
+                    let ident = ident.clone();
+                    let _ = self.services.settings.update(|cfg| cfg.excluded_applications.push(ident));
+                    self.sync_controls();
+                    self.set_status(s.saved_status);
+                }
+            }
+            TAG_SAVE_EXCLUSIONS => {
+                // SAFETY: reads NSTextView string on main thread.
+                let raw = unsafe {
+                    let val: Id = msg_send![self.exclusions_text, string];
+                    text_of(val)
+                };
+                let apps: Vec<String> = raw.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
+                let _ = self.services.settings.update(|cfg| cfg.excluded_applications = apps);
+                self.sync_controls();
+                self.set_status(s.saved_status);
+            }
+            TAG_CHECK_UPDATES => {
+                self.services.updates.check(false, false);
+            }
+            TAG_INSTALL_UPDATE => {
+                self.services.updates.install_available();
+            }
+            TAG_OPEN_ACCESSIBILITY => {
+                open_permission_settings();
+            }
+            TAG_QUIT => {
+                let _ = &self.target;
+                quit();
+            }
+            _ => {}
+        }
+        let _ = awaiting_permission();
+    }
 }

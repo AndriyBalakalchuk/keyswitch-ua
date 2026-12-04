@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use ks_backend::constants::{LAYOUT_GROUP_COUNT, LOCK_MASK, SHIFT_MASK};
+use ks_backend::constants::{LAYOUT_GROUP_COUNT, LOCK_MASK, MIN_LAYOUT_GROUP_COUNT, SHIFT_MASK};
 use ks_backend::selected_text::{RefusalReason, SelectedText, SelectionError, SelectionRefused};
 use ks_backend::{BackendError, BackendProbe, FocusInfo, InputBackend, Injection, KeyEvent, KeyFilter, KeyListener, ScreenAnchor};
 use ks_config::logsetup;
@@ -216,7 +216,7 @@ impl X11Backend {
     pub fn with_group_count(group_count: usize, connector: Connector, selection_factory: Option<SelectionFactory>) -> X11Backend {
         X11Backend {
             shared: Arc::new(Shared {
-                group_count: group_count.clamp(LAYOUT_GROUP_COUNT.to::<usize>(), MAX_XKB_GROUPS),
+                group_count: group_count.clamp(MIN_LAYOUT_GROUP_COUNT, MAX_XKB_GROUPS),
                 connector,
                 selection_factory,
                 api: Mutex::new(None),
@@ -1004,6 +1004,31 @@ impl InputBackend for X11Backend {
 
     fn switch_group(&self, group: i32) -> Result<(), BackendError> {
         self.shared.switch_group(group)
+    }
+
+    fn layout_codes(&self) -> Vec<String> {
+        let Some(api) = self.shared.api() else {
+            return vec!["us".to_owned(), "ua".to_owned()];
+        };
+        let s_keycode = api.keycode_for_keysym(u32::from(b's'));
+        if s_keycode == 0 {
+            return vec!["us".to_owned(), "ua".to_owned()];
+        }
+        let mut codes: Vec<String> = Vec::new();
+        for g in 0..self.shared.group_count {
+            let ks = api.keysym(s_keycode, g.low::<u8>(), 0);
+            let ch = keysym_to_utf32(ks).and_then(char::from_u32);
+            let code = match ch {
+                Some('і' | 'І') => "ua",
+                Some(c) if c.is_ascii_alphabetic() => "us",
+                Some(c) if ('\u{0400}'..='\u{04FF}').contains(&c) => "ru",
+                _ => continue,
+            };
+            if !codes.iter().any(|existing| existing == code) {
+                codes.push(code.to_owned());
+            }
+        }
+        if codes.len() >= 2 { codes } else { vec!["us".to_owned(), "ua".to_owned()] }
     }
 
     fn active_application(&self) -> String {

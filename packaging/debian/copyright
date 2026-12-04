@@ -1,17 +1,10 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: KeySwitch
-Source: https://github.com/olegius88/keyswitch
+Upstream-Name: KeySwitch UA
+Source: https://github.com/AndriyBalakalchuk/keyswitch-ua
 
 Files: *
-Copyright: 2026 Oleg Shevchuk
-License: GPL-3+
-
-Files: model/intent_v1/sources/en_US.lm
- model/intent_v1/sources/ru_RU.lm
- model/intent_v1/layout_intent_v1.ksm
- resources/models/layout_intent_v1.ksm
-Copyright: 2013, 2014, marmuta <marmvta@gmail.com>
-  2011, 2012, Francesco Fumanti <francesco.fumanti@gmx.net>
+Copyright: 2026 Andriy Balakalchuk
+           2026 Oleg Shevchuk
 License: GPL-3+
 
 License: GPL-3+

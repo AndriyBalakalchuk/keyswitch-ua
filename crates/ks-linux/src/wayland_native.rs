@@ -49,8 +49,8 @@ pub const SYS_INPUT_DIR: &str = "/sys/class/input";
 pub const UINPUT_PATH: &str = "/dev/uinput";
 pub const VIRTUAL_KEYBOARD_NAME: &[u8] = b"KeySwitch Virtual Keyboard";
 
-pub const KWIN_CALLBACK_PATH: &str = "/io/github/olegius88/KeySwitch/KWin";
-pub const KWIN_CALLBACK_IFACE: &str = "io.github.olegius88.KeySwitch.KWin";
+pub const KWIN_CALLBACK_PATH: &str = "/io/github/andriybalakalchuk/KeySwitchUA/KWin";
+pub const KWIN_CALLBACK_IFACE: &str = "io.github.andriybalakalchuk.KeySwitchUA.KWin";
 pub const KWIN_WATCHER_PLUGIN: &str = "keyswitch_wayland_watcher";
 pub const KWIN_ACTION_PLUGIN: &str = "keyswitch_wayland_action";
 
@@ -1228,7 +1228,7 @@ impl GnomeShared {
     }
 }
 
-/// GNOME Shell 45-51 Wayland integration via `keyswitch@io.github.olegius88.KeySwitch`.
+/// GNOME Shell 45-51 Wayland integration via `keyswitch@io.github.andriybalakalchuk.KeySwitchUA`.
 pub struct GnomeShellAdapter {
     shared: Arc<GnomeShared>,
     error: Mutex<String>,
@@ -1365,7 +1365,7 @@ struct KwinReport {
     shared: Arc<KdeShared>,
 }
 
-#[zbus::interface(name = "io.github.olegius88.KeySwitch.KWin")]
+#[zbus::interface(name = "io.github.andriybalakalchuk.KeySwitchUA.KWin")]
 impl KwinReport {
     fn report(&self, payload: String) {
         let parsed = {

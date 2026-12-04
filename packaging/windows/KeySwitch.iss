@@ -10,10 +10,6 @@
 #ifndef SetupIcon
   #error SetupIcon is required
 #endif
-; x64 (the default), arm64 or x86. The x64 installer also installs on Windows 11 on Arm,
-; where the program runs under emulation; the arm64 one installs only there. The x86 one,
-; for 32-bit Windows, installs wherever x86 code runs and in 32-bit mode: a 64-bit mode
-; that matched 32-bit Windows would make Setup stop there with an error.
 #ifndef Arch
   #define Arch "x64"
 #endif
@@ -31,15 +27,15 @@
 #endif
 
 [Setup]
-AppId={{8E630D23-C19A-4B31-9D59-0F75F925BB95}
-AppName=KeySwitch
+AppId={{A7C92B4F-5D1E-48A3-9C26-1E8B4F0A3D72}
+AppName=KeySwitch UA
 AppVersion={#MyAppVersion}
-AppPublisher=Oleg Shevchuk
-AppPublisherURL=https://github.com/olegius88/keyswitch
-AppSupportURL=https://github.com/olegius88/keyswitch/issues
-AppUpdatesURL=https://github.com/olegius88/keyswitch/releases
-DefaultDirName={localappdata}\Programs\KeySwitch
-DefaultGroupName=KeySwitch
+AppPublisher=Andriy Balakalchuk
+AppPublisherURL=https://github.com/AndriyBalakalchuk/keyswitch-ua
+AppSupportURL=https://github.com/AndriyBalakalchuk/keyswitch-ua/issues
+AppUpdatesURL=https://github.com/AndriyBalakalchuk/keyswitch-ua/releases
+DefaultDirName={localappdata}\Programs\KeySwitchUA
+DefaultGroupName=KeySwitch UA
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir={#OutputDir}
@@ -52,52 +48,37 @@ ArchitecturesAllowed={#ArchitecturesSupported}
 ArchitecturesInstallIn64BitMode={#ArchitecturesIn64BitMode}
 UninstallDisplayIcon={app}\resources\keyswitch.ico
 VersionInfoVersion={#MyAppVersion}.0
-VersionInfoCompany=Oleg Shevchuk
-VersionInfoDescription=KeySwitch installer
-VersionInfoProductName=KeySwitch
+VersionInfoCompany=Andriy Balakalchuk
+VersionInfoDescription=KeySwitch UA installer
+VersionInfoProductName=KeySwitch UA
 VersionInfoProductVersion={#MyAppVersion}
 
 [Languages]
-Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Дополнительные ярлыки:"; Flags: unchecked
-
-; The Rust program is one executable and its resources folder, and it carries no library of its own. What a Python release
-; (up to 0.66.2) left in the install folder is removed on an update over it, whichever release that was: its runtime and
-; libraries by their kind, its own folders by name. The settings and data live in %APPDATA% and are not touched.
-[InstallDelete]
-Type: filesandordirs; Name: "{app}\keyswitch"
-Type: filesandordirs; Name: "{app}\PIL"
-Type: filesandordirs; Name: "{app}\licenses"
-Type: files; Name: "{app}\*.dll"
-Type: files; Name: "{app}\*.pyd"
-Type: files; Name: "{app}\*.zip"
-Type: files; Name: "{app}\*.md"
+Name: "desktopicon"; Description: "Створити ярлик на робочому столі"; GroupDescription: "Додаткові ярлики:"; Flags: unchecked
 
 [Files]
 Source: "{#SourceDir}\KeySwitch.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\resources\*"; DestDir: "{app}\resources"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\KeySwitch"; Filename: "{app}\KeySwitch.exe"; IconFilename: "{app}\resources\keyswitch.ico"
-Name: "{autodesktop}\KeySwitch"; Filename: "{app}\KeySwitch.exe"; IconFilename: "{app}\resources\keyswitch.ico"; Tasks: desktopicon
+Name: "{group}\KeySwitch UA"; Filename: "{app}\KeySwitch.exe"; IconFilename: "{app}\resources\keyswitch.ico"
+Name: "{autodesktop}\KeySwitch UA"; Filename: "{app}\KeySwitch.exe"; IconFilename: "{app}\resources\keyswitch.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\KeySwitch.exe"; Description: "Запустить KeySwitch"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\KeySwitch.exe"; Description: "Запустити KeySwitch UA"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\KeySwitch.exe"; Parameters: "--hidden"; Flags: nowait skipifnotsilent; Check: IsKeySwitchAutoUpdate
 
 [Code]
 const
   // The single-instance mutex of the running application (constants::MUTEX_NAME of ks-win).
-  KeySwitchMutex = 'Local\io.github.olegius88.KeySwitch';
-  // An update is installed by the application, which shuts itself down after starting it.
+  KeySwitchMutex = 'Local\io.github.andriybalakalchuk.KeySwitchUA';
   UpdateExitGraceMilliseconds = 10000;
   ForcedExitWaitMilliseconds = 5000;
-  // Windows releases the files of a process a moment after its handles.
   FileReleaseMilliseconds = 500;
-  // A killed program's file can stay in use a little longer than its mutex: the uninstaller waits up to ten seconds for it.
   ExeReleaseTries = 40;
   ExeReleasePollMilliseconds = 250;
   PollMilliseconds = 100;
@@ -122,9 +103,6 @@ begin
   Result := not CheckForMutexes(KeySwitchMutex);
 end;
 
-// Restart Manager closes only programs that answer the request to end the session;
-// KeySwitch lives in the tray and its window only hides, so a running KeySwitch kept
-// its files and the installation stopped with exit code 5.
 procedure StopKeySwitch(GraceMilliseconds: Integer);
 var
   ResultCode: Integer;
@@ -149,8 +127,6 @@ begin
   Result := '';
 end;
 
-// Right after the program is killed its file can still be in use; an uninstaller that tried to delete it then left
-// KeySwitch.exe and its folder behind. The file is deleted here, as soon as Windows lets go of it.
 procedure DeleteKeySwitchExe;
 var
   Exe: String;

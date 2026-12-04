@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <rect x="5" y="5" width="118" height="118" rx="25" fill="#0057b7"/>
+  <rect x="9" y="9" width="110" height="110" rx="21" fill="none" stroke="#ffd700" stroke-width="4"/>
+  <text x="64" y="80" text-anchor="middle" font-family="DejaVu Sans,sans-serif" font-size="52" font-weight="700" fill="#ffd700">UA</text>
+</svg>

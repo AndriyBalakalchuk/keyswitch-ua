@@ -264,9 +264,9 @@ fn layouts_are_found_by_probing_the_q_key_and_keys_get_the_engines_names() {
     assert!(is_cyrillic("й") && !is_cyrillic("q") && !is_cyrillic(""));
     let api = FakeApi::new();
     let found = select_layout_indices(2, &|code, state, index| api.translate_key(code, state, index));
-    assert_eq!(found.unwrap(), (EN, RU));
+    assert_eq!(found.unwrap(), vec![("us".to_owned(), EN), ("ru".to_owned(), RU)]);
     let only_english = select_layout_indices(2, &|_, _, _| "q".to_owned());
-    assert!(error_text(only_english).contains("английская и русская"));
+    assert!(error_text(only_english).contains("EN, UA, RU"));
     assert_eq!(key_name(EVDEV_KEY_ENTER, "x", ""), "Return");
     assert_eq!(key_name(99999, "A", ""), "a");
     assert_eq!(key_name(99999, "Cyrillic_a", ""), "Cyrillic_a");
@@ -291,7 +291,7 @@ fn the_probe_names_the_layouts_or_the_reason_there_are_none() {
     api.st().names = vec!["us".to_owned()];
     let (api, backend, _events) = make();
     api.st().names = vec!["us".to_owned()];
-    assert!(backend.probe().error.contains("английская и русская"));
+    assert!(backend.probe().error.contains("EN, UA, RU"));
 }
 
 #[test]
@@ -730,9 +730,15 @@ fn what_the_compositor_knows_is_asked_through() {
 #[test]
 fn layouts_of_other_alphabets_are_passed_over() {
     let found = select_layout_indices(5, &|_, _, index| ["1", "\u{3b1}", "q", "w", "й"][usize::try_from(index).unwrap()].to_owned());
-    assert_eq!(found.unwrap(), (2, 4));
-    let russian_first = select_layout_indices(3, &|_, _, index| ["й", "ц", "q"][usize::try_from(index).unwrap()].to_owned());
-    assert_eq!(russian_first.unwrap(), (2, 0));
+    assert_eq!(found.unwrap(), vec![("us".to_owned(), 2), ("ru".to_owned(), 4)]);
+    let three = select_layout_indices(3, &|key, _, index| match (index, key) {
+        (0, _) => "q".to_owned(),
+        (1, 31) => "і".to_owned(),
+        (1, _) => "й".to_owned(),
+        (_, 31) => "ы".to_owned(),
+        (_, _) => "й".to_owned(),
+    });
+    assert_eq!(three.unwrap(), vec![("us".to_owned(), 0), ("ua".to_owned(), 1), ("ru".to_owned(), 2)]);
     assert_eq!(key_name(99999, "я", ""), "я");
     assert_eq!(key_name(99999, "", "я"), "KEY_99999");
 }
@@ -1045,5 +1051,8 @@ fn every_key_of_the_table_has_its_name() {
     assert_eq!(key_name(999, "", "z"), "z");
     assert_eq!(key_name(999, "", ""), "KEY_999");
     assert!(select_layout_indices(1, &|_, _, _| "й".to_owned()).is_err());
-    assert_eq!(select_layout_indices(3, &|_, _, index| ["é", "q", "й"][index.to::<usize>()].to_owned()).ok(), Some((1, 2)));
+    assert_eq!(
+        select_layout_indices(3, &|_, _, index| ["é", "q", "й"][index.to::<usize>()].to_owned()).ok(),
+        Some(vec![("us".to_owned(), 1), ("ru".to_owned(), 2)])
+    );
 }

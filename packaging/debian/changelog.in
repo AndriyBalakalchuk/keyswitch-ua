@@ -1,7 +1,6 @@
 keyswitch (@VERSION@) unstable; urgency=medium
 
-  * Share the typed keyboard-backend contract with the new Windows target.
-  * Keep manual layout protection and all existing X11 behavior intact.
-  * Extend unit coverage and cross-platform release automation.
+  * KeySwitch UA: lightweight manual EN/UA/RU layout switcher for last word and selected text.
+  * Ukrainian UI by default (+ English), zero background network traffic, manual GitHub Releases updates.
 
- -- Oleg Shevchuk <sh.oleg@list.ru>  Thu, 27 Aug 2026 01:25:00 +0500
+ -- Andriy Balakalchuk <andriybalakalchuk@users.noreply.github.com>  Fri, 04 Dec 2026 12:00:00 +0200

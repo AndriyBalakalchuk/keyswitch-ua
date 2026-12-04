@@ -61,7 +61,7 @@ pub const ATSPI_STATE_FOCUSED: u32 = 12;
 pub const ATSPI_ROLE_PASSWORD_TEXT: u32 = 40;
 
 
-pub const APP_ID: &str = "io.github.olegius88.KeySwitch";
+pub const APP_ID: &str = "io.github.andriybalakalchuk.KeySwitchUA";
 pub const APP_NAME: &str = "KeySwitch";
 pub const BACKEND_LABEL: &str = "X11 RECORD + XTEST";
 

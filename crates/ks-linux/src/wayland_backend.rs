@@ -173,22 +173,30 @@ pub fn is_cyrillic(text: &str) -> bool {
     text.chars().next().is_some_and(|first| (0x0400..=0x04FF).contains(&first.to::<u32>()))
 }
 
-/// Identify the English and Russian compositor layout indices by probing `KEY_Q`.
-pub fn select_layout_indices(layout_count: usize, translate: &dyn Fn(u32, u32, i64) -> String) -> Result<(i64, i64), BackendError> {
-    let mut english: Option<i64> = None;
-    let mut russian: Option<i64> = None;
+/// Evdev keycode for `S` (`s` in US, `і` in UA, `ы` in RU).
+const EVDEV_KEY_S: u32 = 31;
+
+/// Identify all supported compositor layouts (`us`, `ua`, `ru`) in system order.
+pub fn select_layout_indices(layout_count: usize, translate: &dyn Fn(u32, u32, i64) -> String) -> Result<Vec<(String, i64)>, BackendError> {
+    let mut selected: Vec<(String, i64)> = Vec::new();
     for index in 0..layout_count.to::<i64>() {
         let sample = translate(EVDEV_KEY_Q, 0, index);
-        if english.is_none() && pystr::isascii(&sample) && pystr::isalpha(&sample) {
-            english = Some(index);
-        } else if russian.is_none() && is_cyrillic(&sample) {
-            russian = Some(index);
+        let code = if pystr::isascii(&sample) && pystr::isalpha(&sample) {
+            "us"
+        } else if is_cyrillic(&sample) {
+            let s_sample = translate(EVDEV_KEY_S, 0, index);
+            if s_sample == "і" || s_sample == "І" { "ua" } else { "ru" }
+        } else {
+            continue;
+        };
+        if !selected.iter().any(|(existing, _)| existing == code) {
+            selected.push((code.to_owned(), index));
         }
     }
-    match (english, russian) {
-        (Some(english), Some(russian)) => Ok((english, russian)),
-        _ => Err(failed("В среде Wayland должны быть включены английская и русская раскладки")),
+    if selected.len() < 2 {
+        return Err(failed("У середовищі Wayland мають бути увімкнені принаймні дві підтримувані розкладки (EN, UA, RU)"));
     }
+    Ok(selected)
 }
 
 /// Translate an evdev keycode and XKB keysym into the engine's X11 key vocabulary.
@@ -244,7 +252,7 @@ struct Inner {
     api: Arc<dyn WaylandApi>,
     group_count: usize,
     selection_factory: Option<crate::x11_backend::SelectionFactory>,
-    layouts: Mutex<Option<(i64, i64)>>,
+    layouts: Mutex<Option<Vec<(String, i64)>>>,
     listener: Mutex<Option<KeyListener>>,
     key_filter: Mutex<Option<KeyFilter>>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -373,20 +381,19 @@ impl Drop for WaylandBackend {
 }
 
 impl Inner {
-    fn layouts(&self) -> Result<(i64, i64), BackendError> {
+    fn layouts(&self) -> Result<Vec<(String, i64)>, BackendError> {
         let mut cached = lock(&self.layouts);
-        if let Some(layouts) = *cached {
-            return Ok(layouts);
+        if let Some(layouts) = cached.as_ref() {
+            return Ok(layouts.clone());
         }
         let names = self.api.layout_names();
         let layouts = select_layout_indices(names.len(), &|keycode, state, index| self.api.translate_key(keycode, state, index))?;
-        *cached = Some(layouts);
+        *cached = Some(layouts.clone());
         Ok(layouts)
     }
 
-    fn layout_list(&self) -> Result<[i64; 2], BackendError> {
-        let (english, russian) = self.layouts()?;
-        Ok([english, russian])
+    fn layout_list(&self) -> Result<Vec<i64>, BackendError> {
+        Ok(self.layouts()?.into_iter().map(|(_, idx)| idx).collect())
     }
 
     fn current_group(&self) -> Result<i32, BackendError> {
@@ -1238,10 +1245,17 @@ impl InputBackend for WaylandBackend {
 
     fn switch_group(&self, group: i32) -> Result<(), BackendError> {
         if !(0 <= group && group.to::<usize>() < self.inner.group_count()) {
-            return Err(failed(format!("Неизвестная группа раскладки {group}")));
+            return Err(failed(format!("Невідома група розкладки {group}")));
         }
         let _inject_inner = lock(&self.inner.inject_lock);
         self.inner.switch_group(group)
+    }
+
+    fn layout_codes(&self) -> Vec<String> {
+        self.inner.layouts().map_or_else(
+            |_| vec!["us".to_owned(), "ua".to_owned()],
+            |list| list.into_iter().map(|(code, _)| code).collect(),
+        )
     }
 
     fn active_application(&self) -> String {

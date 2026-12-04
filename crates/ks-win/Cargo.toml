@@ -12,29 +12,18 @@ path = "src/lib.rs"
 name = "KeySwitch"
 path = "src/main.rs"
 
-# Drives real windows from its own main thread, and says itself when it has nothing to drive.
-[[test]]
-name = "e2e_windows"
-harness = false
-
 [dependencies]
 ks-cast.workspace = true
 ks-backend.workspace = true
 ks-config.workspace = true
 ks-text.workspace = true
-ks-lang.workspace = true
-ks-context.workspace = true
 ks-engine.workspace = true
-ks-ui = { path = "../ks-ui" }
-ks-updates = { path = "../ks-updates" }
+ks-ui.workspace = true
+ks-updates.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
-
-[dev-dependencies]
-# The sequences dumped from the Python are gz-compressed JSON lines.
-flate2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

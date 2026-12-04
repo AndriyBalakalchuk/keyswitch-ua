@@ -14,10 +14,10 @@ use crate::wayland_constants::{KDE_WINDOW_ID_CACHE_LIMIT, KDE_WINDOW_ID_START, S
 
 pub const SWAY_IPC_MAGIC: &[u8; 6] = b"i3-ipc";
 
-pub const GNOME_EXTENSION_UUID: &str = "keyswitch@io.github.olegius88.KeySwitch";
+pub const GNOME_EXTENSION_UUID: &str = "keyswitch@io.github.andriybalakalchuk.KeySwitchUA";
 pub const GNOME_DBUS_NAME: &str = "org.gnome.Shell";
-pub const GNOME_DBUS_PATH: &str = "/io/github/olegius88/KeySwitch/Gnome";
-pub const GNOME_DBUS_INTERFACE: &str = "io.github.olegius88.KeySwitch.Gnome";
+pub const GNOME_DBUS_PATH: &str = "/io/github/andriybalakalchuk/KeySwitchUA/Gnome";
+pub const GNOME_DBUS_INTERFACE: &str = "io.github.andriybalakalchuk.KeySwitchUA.Gnome";
 pub const GNOME_EXTENSIONS_BUS_NAME: &str = "org.gnome.Shell.Extensions";
 pub const GNOME_EXTENSIONS_PATH: &str = "/org/gnome/Shell/Extensions";
 pub const GNOME_EXTENSIONS_INTERFACE: &str = "org.gnome.Shell.Extensions";

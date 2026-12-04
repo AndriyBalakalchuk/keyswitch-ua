@@ -30,8 +30,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ks_config::logsetup;
-use ks_ui::windows_ui_model::{SettingSpec, update_settings};
-use ks_updates::{AutomaticInstallGate, SemanticVersion, UpdateError, UpdateRelease};
+use ks_updates::{SemanticVersion, UpdateError};
 
 use crate::constants::{
     ARCHIVE_BUNDLE_NAME, BUNDLE_EXECUTABLE, BUNDLE_EXTENSION, BUNDLE_INFO_PLIST, CHMOD_TOOL, CHOWN_TOOL, CLEAN_PATH, CODESIGN_TOOL, DIRNAME_TOOL,
@@ -44,8 +43,6 @@ use crate::constants::{
 };
 
 const LOGGER: &str = "keyswitch.update";
-const INSTALL_SETTING: &str = "updates.install_automatically";
-const INSTALL_DESCRIPTION: &str = "Скачать проверенный архив, заменить им приложение и перезапустить KeySwitch. Если новая версия не запустится, вернётся прежняя. Когда для замены нужен пароль администратора, обновление ждёт кнопки «Установить сейчас».";
 const TRANSLOCATED: &str = "macOS запустила KeySwitch из временной копии только для чтения: перенесите приложение в папку «Программы» и запустите его оттуда, тогда обновление установится";
 const NOT_A_BUNDLE: &str = "KeySwitch запущен не из приложения KeySwitch.app, обновление ставится вручную";
 const READ_ONLY_VOLUME: &str = "Приложение лежит на томе только для чтения (например, в открытом образе диска): перенесите KeySwitch в папку «Программы»";
@@ -705,38 +702,6 @@ pub fn startup(files: &UpdateFiles, bundle: Option<&Bundle>, now: u64) -> Option
         let _ = ks_updates::remove_previous_installers(&files.downloads, "");
     }
     files.take_result().as_deref().and_then(result_notice)
-}
-
-/// What an automatic check asks before it installs a release by itself: a version that did not start before, a program
-/// that cannot be updated where it lies, and a swap that needs the administrator's password wait for the user.
-#[must_use]
-pub fn automatic_install_gate(files: UpdateFiles, bundle: Result<Bundle, UpdateError>, process: u32) -> AutomaticInstallGate {
-    Arc::new(move |release: &UpdateRelease| {
-        let version = release.version.to_string();
-        if files.failed_versions().contains(&version) {
-            return Some(format!("Доступна версия {version}. Она не запустилась при прошлой установке, поэтому сама не ставится: «Установить сейчас» поставит её снова."));
-        }
-        let placement = bundle.as_ref().map_err(Clone::clone).and_then(|bundle| placement(bundle, process));
-        match placement {
-            Ok(Placement::InPlace) => None,
-            Ok(Placement::NeedsPassword) => Some(format!("Доступна версия {version}. Для её установки нужен пароль администратора: нажмите «Установить сейчас».")),
-            Err(error) => Some(format!("Доступна версия {version}. {error}.")),
-        }
-    })
-}
-
-/// The settings of the Updates page that work on macOS, described as they work here.
-#[must_use]
-pub fn mac_update_settings() -> Vec<SettingSpec> {
-    update_settings()
-        .into_iter()
-        .map(|mut spec| {
-            if spec.path == INSTALL_SETTING {
-                INSTALL_DESCRIPTION.clone_into(&mut spec.description);
-            }
-            spec
-        })
-        .collect()
 }
 
 /// What the helper is told: the bundle, where the old one is, the two versions, whether the settings window was open,

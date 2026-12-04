@@ -33,7 +33,7 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use ks_backend::constants::{
-    ALT_MASK, COMPLETED_ACTION_EVENT_COUNT, CONTROL_MASK, LAYOUT_GROUP_COUNT, LOCK_MASK, POINTER_EVENT_GROUP, SHIFT_MASK,
+    ALT_MASK, COMPLETED_ACTION_EVENT_COUNT, CONTROL_MASK, LOCK_MASK, POINTER_EVENT_GROUP, SHIFT_MASK,
     SUPER_MASK, UNICODE_PACKET_KEY_NAME,
 };
 use ks_backend::selected_text::{SOURCE_CLIPBOARD, SOURCE_UIA};
@@ -42,7 +42,7 @@ use ks_backend::{
     KeyEvent, KeyFilter, KeyListener, RefusalReason, ScreenAnchor, SelectedText, SelectionError, SelectionRefused,
 };
 use ks_config::config::SettingsStore;
-use ks_config::constants::{APPLICATIONS_REMOTE_KEY_INTERVAL_MS, DEFAULT_REMOTE_KEY_INTERVAL_MS};
+use ks_config::constants::DEFAULT_REMOTE_KEY_INTERVAL_MS;
 use ks_config::selection_commands::caret_steps;
 use ks_text::pystr;
 use ks_text::russian_text::{SECONDS, quantity};
@@ -50,7 +50,7 @@ use ks_text::russian_text::{SECONDS, quantity};
 use crate::constants::{
     ALT_KEYS, CF_UNICODETEXT, CHROMIUM_WINDOW_CLASS, CLIPBOARD_SNAPSHOT_MAX_BYTES, CONSOLE_WINDOW_CLASSES, CONTROL_KEYS, DWORD_MASK,
     ENGINE_HOLD_MAX_MS, HELD_KEY_RETRY_POLL_SECONDS, HELD_KEY_RETRY_SECONDS, HOOK_SILENCE_MS, KEY_IN_FLIGHT_POLL_SECONDS, KEY_IN_FLIGHT_WAIT_SECONDS,
-    KEYBOARD_LISTENER_START_TIMEOUT_SECONDS, KEYBOARD_LISTENER_STOP_TIMEOUT_SECONDS, LANG_ENGLISH, LANG_RUSSIAN,
+    KEYBOARD_LISTENER_START_TIMEOUT_SECONDS, KEYBOARD_LISTENER_STOP_TIMEOUT_SECONDS, LANG_ENGLISH, LANG_RUSSIAN, LANG_UKRAINIAN,
     LAYOUT_SWITCH_FAST_POLL_SECONDS, LAYOUT_SWITCH_FAST_POLL_WINDOW_SECONDS, LAYOUT_SWITCH_POLL_SECONDS, LOWORD_MASK, MILLISECONDS_PER_SECOND, MODIFIER_KEYS, MODIFIER_RECHECK_GAP_MS, REMOTE_INPUT_APPLICATIONS,
     REMOTE_KEY_INTERVAL_MAX_MS, TRANSLATIONS_KEPT_MAX,
     KEYPAD_SLASH_KEY_NAME, KEYS_TYPED_BY_VIRTUAL_KEY, PRIMARY_LANGID_MASK, SCAN_CODE_LEFT_SHIFT, SCAN_CODE_RIGHT_SHIFT, SELECTION_ACCESSIBILITY_POLL_SECONDS, SELECTION_ACCESSIBILITY_WAIT_SECONDS, SELECTION_CLIPBOARD_POLL_SECONDS, SELECTION_CLIPBOARD_TIMEOUT_SECONDS,
@@ -336,14 +336,25 @@ pub fn primary_language(layout: i64) -> i64 {
     (layout & LOWORD_MASK) & PRIMARY_LANGID_MASK
 }
 
-pub fn select_layout_pair(layouts: &[i64]) -> Result<(i64, i64), WindowsBackendError> {
-    let first_of = |language: i64| layouts.iter().copied().find(|&layout| primary_language(layout) == language).unwrap_or(0);
-    let english = first_of(LANG_ENGLISH);
-    let russian = first_of(LANG_RUSSIAN);
-    if english == 0 || russian == 0 {
-        return Err(failed("В Windows должны быть установлены английская и русская раскладки"));
+/// Select all supported keyboard layouts (`us`, `ua`, `ru`) installed in Windows, preserving system order.
+/// Requires at least two distinct supported layouts.
+pub fn select_layouts(layouts: &[i64]) -> Result<Vec<(String, i64)>, WindowsBackendError> {
+    let mut selected: Vec<(String, i64)> = Vec::new();
+    for &layout in layouts {
+        let code = match primary_language(layout) {
+            LANG_ENGLISH => "us",
+            LANG_UKRAINIAN => "ua",
+            LANG_RUSSIAN => "ru",
+            _ => continue,
+        };
+        if !selected.iter().any(|(existing, _)| existing == code) {
+            selected.push((code.to_owned(), layout));
+        }
     }
-    Ok((english, russian))
+    if selected.len() < 2 {
+        return Err(failed("У Windows мають бути встановлені принаймні дві підтримувані розкладки (EN, UA, RU)"));
+    }
+    Ok(selected)
 }
 
 pub fn key_name(virtual_key: u32) -> String {
@@ -401,8 +412,8 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn valid_group(group: i32) -> bool {
-    (0..LAYOUT_GROUP_COUNT).contains(&group)
+fn valid_group(group: i32, count: usize) -> bool {
+    usize::try_from(group).is_ok_and(|idx| idx < count)
 }
 
 /// A value the engine's thread sets now and then and the hook's thread copies at each key. The mutex is held only for
@@ -597,7 +608,7 @@ struct Inner {
     api: Arc<dyn WindowsAPI>,
     clock: Arc<dyn Clock>,
     /// Asked before the hook starts, so the hook's thread only ever reads the value.
-    layouts: OnceLock<(i64, i64)>,
+    layouts: OnceLock<Vec<(String, i64)>>,
     listener: Slot<KeyListener>,
     key_filter: Slot<KeyFilter>,
     thread: Mutex<Option<HookThread>>,
@@ -720,7 +731,7 @@ impl WindowsBackend {
         self.inner.running.load(Ordering::Acquire)
     }
 
-    pub fn layouts(&self) -> Result<(i64, i64), WindowsBackendError> {
+    pub fn layouts(&self) -> Result<Vec<(String, i64)>, WindowsBackendError> {
         self.inner.layouts()
     }
 
@@ -787,6 +798,13 @@ impl InputBackend for WindowsBackend {
 
     fn switch_group(&self, group: i32) -> Result<(), BackendError> {
         self.inner.switch_group(group)
+    }
+
+    fn layout_codes(&self) -> Vec<String> {
+        self.inner.layouts().map_or_else(
+            |_| vec!["us".to_owned(), "ua".to_owned()],
+            |list| list.into_iter().map(|(code, _)| code).collect(),
+        )
     }
 
     fn active_application(&self) -> String {
@@ -860,26 +878,26 @@ impl InputBackend for WindowsBackend {
 }
 
 impl Inner {
-    fn layouts(&self) -> Result<(i64, i64), WindowsBackendError> {
+    fn layouts(&self) -> Result<Vec<(String, i64)>, WindowsBackendError> {
         if let Some(layouts) = self.layouts.get() {
-            return Ok(*layouts);
+            return Ok(layouts.clone());
         }
-        let layouts = select_layout_pair(&self.api.loaded_layouts()?)?;
-        Ok(*self.layouts.get_or_init(|| layouts))
+        let layouts = select_layouts(&self.api.loaded_layouts()?)?;
+        Ok(self.layouts.get_or_init(|| layouts).clone())
     }
 
     fn probe(&self) -> BackendProbe {
         let answer = (|| -> Result<BackendProbe, WindowsBackendError> {
-            let (english, russian) = self.layouts()?;
+            let list = self.layouts()?;
             let group = self.group_for_layout(self.api.foreground_layout())?;
-            let layout_names = format!("{:08X},{:08X}", english & DWORD_MASK, russian & DWORD_MASK);
+            let layout_names: Vec<String> = list.iter().map(|(_, hkl)| format!("{:08X}", hkl & DWORD_MASK)).collect();
             Ok(BackendProbe {
                 available: true,
                 session_type: "windows".to_owned(),
                 display: "Win32 desktop".to_owned(),
                 record_version: "WH_KEYBOARD_LL".to_owned(),
                 xtest_version: "SendInput".to_owned(),
-                xkb_version: format!("HKL {layout_names}"),
+                xkb_version: format!("HKL {}", layout_names.join(",")),
                 current_group: group,
                 error: String::new(),
             })
@@ -1019,8 +1037,8 @@ impl Inner {
 
     fn switch_group(&self, group: i32) -> Result<(), WindowsBackendError> {
         let from_menu = self.menu_switch.swap(false, Ordering::AcqRel);
-        self.layouts()?;
-        if !valid_group(group) {
+        let count = self.layouts()?.len();
+        if !valid_group(group, count) {
             return Err(failed(format!("Неизвестная группа раскладки {group}")));
         }
         let _inject_inner = lock(&self.inject_lock);
@@ -1067,19 +1085,13 @@ impl Inner {
     }
 
     fn group_for_layout(&self, layout: i64) -> Result<i32, WindowsBackendError> {
-        let (english, russian) = self.layouts()?;
-        if layout == english {
-            return Ok(0);
-        }
-        if layout == russian {
-            return Ok(1);
+        let list = self.layouts()?;
+        if let Some(idx) = list.iter().position(|(_, hkl)| *hkl == layout) {
+            return Ok(idx.to::<i32>());
         }
         let language = primary_language(layout);
-        if primary_language(english) == language {
-            return Ok(0);
-        }
-        if primary_language(russian) == language {
-            return Ok(1);
+        if let Some(idx) = list.iter().position(|(_, hkl)| primary_language(*hkl) == language) {
+            return Ok(idx.to::<i32>());
         }
         Ok(-1)
     }
@@ -1615,13 +1627,13 @@ impl Inner {
         let state = self.normalized_state();
         // The layouts are known before the hook starts. Were they not, the Python's callback would raise, and the key
         // would pass; so it does here.
-        let Ok((english, russian)) = self.layouts() else {
+        let Ok(list) = self.layouts() else {
             return false;
         };
-        let characters = vec![
-            self.translated(native.virtual_key, native.scan_code, state, english),
-            self.translated(native.virtual_key, native.scan_code, state, russian),
-        ];
+        let characters: Vec<String> = list
+            .iter()
+            .map(|(_, hkl)| self.translated(native.virtual_key, native.scan_code, state, *hkl))
+            .collect();
         // The layouts were read just above and stay: an unknown layout is the group of none.
         let group = self.group_in_front(foreground).unwrap_or(-1);
         let character = usize::try_from(group).ok().and_then(|index| characters.get(index)).cloned().unwrap_or_default();
@@ -1766,14 +1778,14 @@ impl Inner {
 
     fn inject_correction_inner(&self, injection: &Injection<'_>) -> Result<i32, WindowsBackendError> {
         let Injection { strokes, target_group, boundary, source_group, late, trailing, kept_tail, erased, .. } = *injection;
-        self.layouts()?;
-        if !valid_group(target_group) {
+        let layout_count = self.layouts()?.len();
+        if !valid_group(target_group, layout_count) {
             return Err(failed(format!("Неизвестная группа раскладки {target_group}")));
         }
         let literal: Vec<&KeyEvent> = trailing.iter().chain(boundary).collect();
         let rendered_source_group =
             source_group.unwrap_or_else(|| strokes.first().map_or(target_group, |stroke| stroke.group));
-        if !valid_group(rendered_source_group) {
+        if !valid_group(rendered_source_group, layout_count) {
             return Err(failed(format!("Неизвестная исходная группа раскладки {rendered_source_group}")));
         }
         if kept_tail != 0 && (kept_tail >= strokes.len() || source_group.is_none()) {
@@ -1797,7 +1809,7 @@ impl Inner {
         // own injection.
         let late_inputs = self.strokes_inputs(late.iter(), false, Some(final_group));
         let literal_group = literal.first().map_or(rendered_source_group, |stroke| stroke.group);
-        if !valid_group(literal_group) || literal.iter().any(|stroke| stroke.group != literal_group) {
+        if !valid_group(literal_group, layout_count) || literal.iter().any(|stroke| stroke.group != literal_group) {
             return Err(failed("Некорректная раскладка пунктуации; замена отменена"));
         }
         let mut late_deleted = false;
@@ -1974,10 +1986,11 @@ impl Inner {
         if self.translated(virtual_key, scan_code, state, layout) != stroke.character {
             return None;
         }
+        let count = self.layouts().map_or(2, |list| list.len());
         Some(KeyEvent {
             keycode: scan_code,
             key_name: String::new(),
-            characters: vec![stroke.character.clone(); LAYOUT_GROUP_COUNT.to::<usize>()],
+            characters: vec![stroke.character.clone(); count],
             group,
             state,
             ..stroke.clone()
@@ -2000,12 +2013,7 @@ impl Inner {
     /// 0: typed in one call, a correction reached a Linux desktop controlled through TeamViewer with letters lost and a later
     /// one repeated. A value of the setting past its range is taken as its nearest end, one that is no number as the default.
     fn typing_pace(&self) -> Option<f64> {
-        let interval_ms = self
-            .settings
-            .get()
-            .and_then(|settings| settings.read(APPLICATIONS_REMOTE_KEY_INTERVAL_MS))
-            .unwrap_or(DEFAULT_REMOTE_KEY_INTERVAL_MS)
-            .clamp(0, REMOTE_KEY_INTERVAL_MAX_MS);
+        let interval_ms = DEFAULT_REMOTE_KEY_INTERVAL_MS.clamp(0, REMOTE_KEY_INTERVAL_MAX_MS);
         if interval_ms == 0 || !remote_input_application(&self.api.active_application()) {
             return None;
         }
@@ -2411,12 +2419,12 @@ impl Inner {
 
     /// The pair's own layout for `group`.
     fn layout_of_group(&self, group: i32) -> Result<i64, WindowsBackendError> {
-        let (english, russian) = self.layouts()?;
-        match group {
-            0 => Ok(english),
-            1 => Ok(russian),
-            _ => Err(failed("tuple index out of range")),
-        }
+        let list = self.layouts()?;
+        usize::try_from(group)
+            .ok()
+            .and_then(|idx| list.get(idx))
+            .map(|(_, hkl)| *hkl)
+            .ok_or_else(|| failed("layout group index out of range"))
     }
 
     /// Switch the window's layout to `group` and wait for it to say so; whether the layout changed.

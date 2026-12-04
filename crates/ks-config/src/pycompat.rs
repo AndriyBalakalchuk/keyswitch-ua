@@ -11,7 +11,6 @@
 //! `==` and truth value over JSON values (`1 == True == 1.0`, a dict equals a dict in any order) live in `settings_file`,
 //! with the tree they compare; the crates not typed yet still call them from here.
 
-pub use crate::settings_file::{as_py_int, is_py_int, json_loads, py_eq, truthy};
 use std::io;
 use std::path::{Path, PathBuf};
 

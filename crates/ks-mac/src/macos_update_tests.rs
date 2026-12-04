@@ -7,9 +7,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use ks_updates::ReleaseAsset;
-
-const REQUIREMENT: &str = "identifier \"io.github.olegius88.KeySwitch\" and anchor apple generic";
+const REQUIREMENT: &str = "identifier \"io.github.andriybalakalchuk.KeySwitchUA\" and anchor apple generic";
 
 type Handler = Box<dyn Fn(&str, &[String]) -> io::Result<Output> + Send + Sync>;
 type Starter = Box<dyn Fn(&Path, &[String]) -> io::Result<()> + Send + Sync>;
@@ -754,38 +752,6 @@ fn the_start_keeps_an_old_version_that_could_not_go_back() {
     assert_eq!(startup(files, Some(&place.bundle), 0), None);
     assert!(stranded.join("previous").exists(), "the old version that did not go back stays");
     assert!(!other.exists());
-}
-
-#[test]
-fn an_automatic_install_waits_for_the_user_when_it_cannot_go_by_itself() {
-    let place = Place::new("gate");
-    let release = |version: &str| UpdateRelease {
-        version: SemanticVersion::parse(version).unwrap(),
-        tag: format!("v{version}"),
-        page_url: String::new(),
-        notes: String::new(),
-        asset: ReleaseAsset { name: String::new(), url: String::new(), size: 1, sha256: String::new() },
-    };
-    let gate = automatic_install_gate(place.files.clone(), Ok(place.bundle.clone()), 7);
-    assert_eq!(gate(&release("2.0.0")), None);
-    place.files.add_failed_version("2.0.0");
-    assert!(gate(&release("2.0.0")).unwrap().contains("не запустилась при прошлой установке"));
-    mode(&place.bundle.parent, 0o555);
-    assert!(gate(&release("2.1.0")).unwrap().contains("нужен пароль администратора"));
-    mode(&place.bundle.parent, 0o755);
-    let gone = automatic_install_gate(place.files.clone(), Ok(Bundle { path: place.root.join("gone/K.app"), parent: place.root.join("gone") }), 7);
-    assert!(gone(&release("2.1.0")).unwrap().contains("рядом с приложением"));
-    let translocated = automatic_install_gate(place.files.clone(), Err(failed(TRANSLOCATED)), 7);
-    assert!(translocated(&release("2.1.0")).unwrap().contains("временной копии"));
-}
-
-#[test]
-fn the_install_setting_is_described_as_it_works_on_a_mac() {
-    let specs = mac_update_settings();
-    assert_eq!(specs.len(), update_settings().len());
-    assert_eq!(specs[0].description, update_settings()[0].description);
-    let install = specs.iter().find(|spec| spec.path == INSTALL_SETTING).unwrap();
-    assert_eq!(install.description, INSTALL_DESCRIPTION);
 }
 
 // -------------------------------------------------------------------------------------------------------- the helper

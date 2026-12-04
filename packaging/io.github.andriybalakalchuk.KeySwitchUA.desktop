@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=KeySwitch UA
+Comment=Switch keyboard layout of last typed word or selected text (EN / UA / RU)
+Comment[uk]=Перемикання розкладки останнього слова або виділеного тексту (EN / UA / RU)
+Exec=keyswitch
+Icon=keyswitch
+Terminal=false
+Categories=Utility;GTK;
+Keywords=keyboard;layout;language;switcher;клавіатура;розкладка;українська;
+StartupNotify=true

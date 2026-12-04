@@ -3,19 +3,16 @@ Version: @VERSION@
 Section: utils
 Priority: optional
 Architecture: @ARCHITECTURE@
-Maintainer: Oleg Shevchuk <sh.oleg@list.ru>
-Depends: at-spi2-core, curl, libadwaita-1-0, libc6, libgcc-s1, libgtk-4-1, libxkbcommon0, libhunspell-1.7-0, hunspell-en-us, hunspell-ru
-Homepage: https://github.com/olegius88/keyswitch
-Description: automatic EN/RU keyboard layout correction for Ubuntu (X11 and Wayland)
- KeySwitch detects words entered using the wrong English or Russian keyboard
- layout, switches the active keyboard layout and replaces the already typed
- word on both X11 and Wayland desktops (GNOME Shell, KDE Plasma and sway). Its
- precision-first hybrid detector combines hard safety guards, frequency
- lexicons, Hunspell morphology, character n-grams, a checksum-validated bundled
- local linear classifier and explicit local rules. A separate local contextual
- classifier can keep, convert, wait or suggest using recent text. Optional
- AT-SPI field reading is disabled by default; no text is sent to a service.
+Maintainer: Andriy Balakalchuk <andriybalakalchuk@users.noreply.github.com>
+Depends: at-spi2-core, curl, libadwaita-1-0, libc6, libgcc-s1, libgtk-4-1, libxkbcommon0
+Homepage: https://github.com/AndriyBalakalchuk/keyswitch-ua
+Description: lightweight EN/UA/RU keyboard layout switcher for Linux (X11 and Wayland)
+ KeySwitch UA is a fast, lightweight, privacy-first utility that converts the
+ last typed word or currently selected text between English, Ukrainian, and
+ Russian keyboard layouts using a configurable shortcut (Double Shift by
+ default).
  .
- It includes a GTK 4 and Libadwaita settings interface, global hotkeys,
- application and word exclusions, correction history, autostart integration
- and a desktop status indicator.
+ All processing happens strictly locally with zero telemetry, zero word
+ logging, and zero background network requests. Updates are checked only
+ manually from GitHub Releases. Includes a GTK 4 / Libadwaita settings window,
+ application exclusions, autostart toggle, and system tray icon.

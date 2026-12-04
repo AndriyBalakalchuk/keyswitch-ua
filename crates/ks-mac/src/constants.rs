@@ -229,7 +229,7 @@ pub const NESTED_DIRECTORIES: [&str; 1] = ["Utilities"];
 /// launchd reads every property list in this directory when the user logs in.
 pub const LAUNCH_AGENTS_DIRECTORY: &str = "Library/LaunchAgents";
 /// The bundle identifier of the application, which also labels its launch agent.
-pub const APP_ID: &str = "io.github.olegius88.KeySwitch";
+pub const APP_ID: &str = "io.github.andriybalakalchuk.KeySwitchUA";
 pub const BACKEND_LABEL: &str = "CGEventTap + CGEventPost";
 
 // ---- the one-time hints (`hint_place`, `hint_panel`): points of the screen

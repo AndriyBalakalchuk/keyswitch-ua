@@ -1,0 +1,8 @@
+{
+  "uuid": "keyswitch@io.github.andriybalakalchuk.KeySwitchUA",
+  "name": "KeySwitch UA Wayland Bridge",
+  "description": "Keyboard layout and active window bridge for KeySwitch UA on GNOME Wayland",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "session-modes": ["user", "ubuntu"],
+  "url": "https://github.com/AndriyBalakalchuk/keyswitch-ua"
+}

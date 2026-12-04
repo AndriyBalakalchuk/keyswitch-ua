@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -14,13 +14,13 @@ use sha2::{Digest, Sha256};
 
 use crate::constants::{
     DOWNLOAD_CHUNK_BYTES, MAX_ASSET_BYTES, MAX_RELEASE_JSON_BYTES, MAX_RELEASE_NOTES_CHARACTERS,
-    PROGRESS_COMPLETE_PERCENT, UPDATE_CHECK_INITIAL_DELAY, UPDATE_CHECK_INTERVAL, UPDATE_REQUEST_TIMEOUT,
+    PROGRESS_COMPLETE_PERCENT, UPDATE_REQUEST_TIMEOUT,
 };
 
-pub const REPOSITORY: &str = "olegius88/keyswitch";
-pub const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/olegius88/keyswitch/releases/latest";
-pub const RELEASE_PAGE_PREFIX: &str = "https://github.com/olegius88/keyswitch/releases/tag/";
-pub const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/olegius88/keyswitch/releases/download/";
+pub const REPOSITORY: &str = "AndriyBalakalchuk/keyswitch-ua";
+pub const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/AndriyBalakalchuk/keyswitch-ua/releases/latest";
+pub const RELEASE_PAGE_PREFIX: &str = "https://github.com/AndriyBalakalchuk/keyswitch-ua/releases/tag/";
+pub const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/AndriyBalakalchuk/keyswitch-ua/releases/download/";
 pub const GITHUB_API_VERSION: &str = "2026-03-10";
 /// The arguments of the update installer; the last one tells the installer to relaunch `KeySwitch` afterwards.
 pub const WINDOWS_INSTALLER_ARGUMENTS: [&str; 7] = [
@@ -600,10 +600,6 @@ pub type Job = Box<dyn FnOnce() + Send>;
 pub type BackgroundRunner = Arc<dyn Fn(Job) -> io::Result<()> + Send + Sync>;
 /// Starts the downloaded installer.
 pub type InstallRequest = Arc<dyn Fn(&Path) -> Result<(), UpdateError> + Send + Sync>;
-/// Asked before an automatic check installs a release by itself: `None` lets it, a message keeps the release announced
-/// with that message, to be installed when the user asks (a release that failed to start before, an install that
-/// needs the administrator's password).
-pub type AutomaticInstallGate = Arc<dyn Fn(&UpdateRelease) -> Option<String> + Send + Sync>;
 
 pub fn run_in_background(action: Job) -> io::Result<()> {
     thread::Builder::new().name("keyswitch-update".into()).spawn(action).map(|_| ())
@@ -637,7 +633,6 @@ struct Inner {
     client: Arc<dyn ReleaseClient>,
     runner: BackgroundRunner,
     install_request: Option<InstallRequest>,
-    automatic_install_gate: Option<AutomaticInstallGate>,
     state: Mutex<State>,
 }
 
@@ -651,7 +646,7 @@ impl UpdateManager {
     /// `target` is `detect_build_update_target()` unless set with [`UpdateManager::with_target`].
     pub fn new(current_version: &str, directory: PathBuf, client: Arc<dyn ReleaseClient>) -> Result<Self, UpdateError> {
         let current = SemanticVersion::parse(current_version)?;
-        let snapshot = UpdateSnapshot::new(UpdatePhase::Idle, "Обновления ещё не проверялись", current.to_string());
+        let snapshot = UpdateSnapshot::new(UpdatePhase::Idle, "Оновлення ще не перевірялись", current.to_string());
         Ok(Self {
             inner: Arc::new(Inner {
                 current,
@@ -660,7 +655,6 @@ impl UpdateManager {
                 client,
                 runner: default_runner(),
                 install_request: None,
-                automatic_install_gate: None,
                 state: Mutex::new(State { observers: Vec::new(), release: None, busy: false, closed: false, snapshot }),
             }),
         })
@@ -692,11 +686,6 @@ impl UpdateManager {
     #[must_use]
     pub fn with_install_request(self, request: InstallRequest) -> Self {
         self.rebuilt(|inner| inner.install_request = Some(request))
-    }
-
-    #[must_use]
-    pub fn with_automatic_install_gate(self, gate: AutomaticInstallGate) -> Self {
-        self.rebuilt(|inner| inner.automatic_install_gate = Some(gate))
     }
 
     #[must_use]
@@ -754,13 +743,6 @@ impl Inner {
         }
     }
 
-    fn set_busy(&self, value: bool) {
-        let mut state = self.lock();
-        if !state.closed {
-            state.busy = value;
-        }
-    }
-
     fn fail(&self, error: &dyn fmt::Display) {
         self.transition(
             UpdateSnapshot::new(UpdatePhase::Error, format!("Обновление не выполнено: {error}"), self.current.to_string()),
@@ -768,9 +750,9 @@ impl Inner {
         );
     }
 
-    fn check_worker(&self, automatic: bool, install_automatically: bool) {
+    fn check_worker(&self) {
         let Some(target) = self.target else {
-            self.fail(&UpdateError::new("Автообновление не поддерживает эту архитектуру"));
+            self.fail(&UpdateError::new("Оновлення не підтримує цю архітектуру"));
             return;
         };
         let release = match self.client.latest_release(target) {
@@ -786,7 +768,7 @@ impl Inner {
             self.transition(
                 UpdateSnapshot::new(
                     UpdatePhase::Current,
-                    format!("Установлена актуальная версия {}", self.current),
+                    format!("Встановлено актуальну версію {}", self.current),
                     self.current.to_string(),
                 ),
                 Some(false),
@@ -794,18 +776,8 @@ impl Inner {
             return;
         }
         self.lock().release = Some(release.clone());
-        let available = self.release_snapshot(UpdatePhase::Available, format!("Доступна версия {}", release.version), &release, 0);
-        if !self.transition(available, None) {
-            return;
-        }
-        if automatic && install_automatically && target.installs_itself() {
-            let Some(message) = self.automatic_install_gate.as_ref().and_then(|gate| gate(&release)) else {
-                self.download_worker(&release);
-                return;
-            };
-            self.transition(self.release_snapshot(UpdatePhase::Available, message, &release, 0), None);
-        }
-        self.set_busy(false);
+        let available = self.release_snapshot(UpdatePhase::Available, format!("Доступна версія {}", release.version), &release, 0);
+        let _ = self.transition(available, Some(false));
     }
 
     fn download_worker(&self, release: &UpdateRelease) {
@@ -872,8 +844,8 @@ impl UpdateController for UpdateManager {
         callback(&snapshot);
     }
 
-    fn check(&self, automatic: bool, install_automatically: bool) -> bool {
-        let checking = UpdateSnapshot::new(UpdatePhase::Checking, "Проверяем GitHub Releases…", self.inner.current.to_string());
+    fn check(&self, _automatic: bool, _install_automatically: bool) -> bool {
+        let checking = UpdateSnapshot::new(UpdatePhase::Checking, "Перевіряємо GitHub Releases…", self.inner.current.to_string());
         let observers = {
             let mut state = self.inner.lock();
             if state.closed || state.busy {
@@ -885,7 +857,7 @@ impl UpdateController for UpdateManager {
         };
         Inner::notify(&observers, &checking);
         let inner = self.inner.clone();
-        if let Err(error) = (self.inner.runner)(Box::new(move || inner.check_worker(automatic, install_automatically))) {
+        if let Err(error) = (self.inner.runner)(Box::new(move || inner.check_worker())) {
             self.inner.fail(&error);
             return false;
         }
@@ -938,85 +910,6 @@ pub fn launch_windows_installer(
         return fail("Имя установщика обновления не прошло проверку");
     }
     spawn(path, &WINDOWS_INSTALLER_ARGUMENTS).map_err(|error| UpdateError::new(error.to_string()))
-}
-
-/// The automatic checks: the first one after [`UPDATE_CHECK_INITIAL_DELAY`], then one every
-/// [`UPDATE_CHECK_INTERVAL`] while the setting stays on. Dropping it, or [`UpdateChecks::stop`], cancels them.
-pub struct UpdateChecks {
-    cancel: Arc<(Mutex<bool>, Condvar)>,
-}
-
-impl UpdateChecks {
-    pub fn start(controller: Arc<dyn UpdateController>, check_automatically: impl Fn() -> bool + Send + 'static) -> Option<Self> {
-        Self::start_with(controller, check_automatically, UPDATE_CHECK_INITIAL_DELAY, UPDATE_CHECK_INTERVAL)
-    }
-
-    /// `None` when the setting is off; the caller starts again when it turns on. The checks only tell of a release.
-    pub fn start_with(
-        controller: Arc<dyn UpdateController>,
-        check_automatically: impl Fn() -> bool + Send + 'static,
-        initial_delay: Duration,
-        interval: Duration,
-    ) -> Option<Self> {
-        Self::installing_with(controller, check_automatically, || false, initial_delay, interval)
-    }
-
-    /// The checks of a build that installs its updates itself: each one installs a release when
-    /// `install_automatically` says so at the time of the check.
-    pub fn installing(
-        controller: Arc<dyn UpdateController>,
-        check_automatically: impl Fn() -> bool + Send + 'static,
-        install_automatically: impl Fn() -> bool + Send + 'static,
-    ) -> Option<Self> {
-        Self::installing_with(controller, check_automatically, install_automatically, UPDATE_CHECK_INITIAL_DELAY, UPDATE_CHECK_INTERVAL)
-    }
-
-    pub fn installing_with(
-        controller: Arc<dyn UpdateController>,
-        check_automatically: impl Fn() -> bool + Send + 'static,
-        install_automatically: impl Fn() -> bool + Send + 'static,
-        initial_delay: Duration,
-        interval: Duration,
-    ) -> Option<Self> {
-        if !check_automatically() {
-            return None;
-        }
-        let cancel = Arc::new((Mutex::new(false), Condvar::new()));
-        let signal = cancel.clone();
-        let spawned = thread::Builder::new().name("keyswitch-update-timer".into()).spawn(move || {
-            let wait = |delay: Duration| -> bool {
-                let (flag, condvar) = &*signal;
-                let guard = flag.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let (guard, _) = condvar
-                    .wait_timeout_while(guard, delay, |cancelled| !*cancelled)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                !*guard
-            };
-            if !wait(initial_delay) {
-                return;
-            }
-            controller.check(true, install_automatically());
-            if !check_automatically() {
-                return;
-            }
-            while wait(interval) {
-                controller.check(true, install_automatically());
-            }
-        });
-        spawned.ok().map(|_| Self { cancel })
-    }
-
-    pub fn stop(&self) {
-        let (flag, condvar) = &*self.cancel;
-        *flag.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        condvar.notify_all();
-    }
-}
-
-impl Drop for UpdateChecks {
-    fn drop(&mut self) {
-        self.stop();
-    }
 }
 
 #[cfg(test)]

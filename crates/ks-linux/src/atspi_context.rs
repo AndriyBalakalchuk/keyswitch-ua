@@ -188,7 +188,7 @@ impl AtspiFieldReader {
         field
     }
 
-    fn read_field(&self, application: &str, window: i64) -> AtspiResult<Option<FieldContext>> {
+    pub fn read_field(&self, application: &str, window: i64) -> AtspiResult<Option<FieldContext>> {
         let Some((node, field_id)) = self.focused(application, window, Self::deadline())? else { return Ok(None) };
         if self.api.role(&node)? == ATSPI_ROLE_PASSWORD_TEXT {
             return Ok(Some(Self::password_field(application, field_id)));

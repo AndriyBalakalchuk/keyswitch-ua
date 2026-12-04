@@ -822,9 +822,14 @@ fn a_replacement_goes_on_while_the_input_held_is_where_it_was() {
 fn layout_languages_pair_selection_and_key_names() {
     assert_eq!(primary_language(ENGLISH_HKL_WITH_DEVICE_FLAGS), LANG_ENGLISH);
     assert_eq!(primary_language(RUSSIAN_HKL), LANG_RUSSIAN);
-    assert_eq!(select_layout_pair(&[RUSSIAN_HKL, ENGLISH_HKL, ENGLISH_HKL]).unwrap(), (ENGLISH_HKL, RUSSIAN_HKL));
+    const UKRAINIAN_HKL: i64 = 0x0000_0422;
+    assert_eq!(primary_language(UKRAINIAN_HKL), LANG_UKRAINIAN);
+    assert_eq!(
+        select_layouts(&[ENGLISH_HKL, UKRAINIAN_HKL, RUSSIAN_HKL, ENGLISH_HKL]).unwrap(),
+        vec![("us".to_owned(), ENGLISH_HKL), ("ua".to_owned(), UKRAINIAN_HKL), ("ru".to_owned(), RUSSIAN_HKL)]
+    );
     for layouts in [[ENGLISH_HKL], [RUSSIAN_HKL]] {
-        assert!(message(&select_layout_pair(&layouts).unwrap_err()).contains("английская и русская"));
+        assert!(select_layouts(&layouts).is_err());
     }
     assert_eq!(key_name(VK_BACK), "BackSpace");
     assert_eq!(key_name(u32::from(b'A')), "a");
@@ -855,8 +860,8 @@ fn the_constructor_rejects_the_default_native_api_outside_windows() {
 fn layouts_probe_group_and_application() {
     let api = FakeWindowsAPI::plain();
     let subject = backend(&api);
-    assert_eq!(subject.layouts().unwrap(), (ENGLISH_HKL, RUSSIAN_HKL));
-    assert_eq!(subject.layouts().unwrap(), (ENGLISH_HKL, RUSSIAN_HKL));
+    assert_eq!(subject.layouts().unwrap(), vec![("us".to_owned(), ENGLISH_HKL), ("ru".to_owned(), RUSSIAN_HKL)]);
+    assert_eq!(subject.layouts().unwrap(), vec![("us".to_owned(), ENGLISH_HKL), ("ru".to_owned(), RUSSIAN_HKL)]);
     assert_eq!(api.state().layout_calls, 1);
     let probe = subject.probe();
     assert!(probe.available);
@@ -889,7 +894,7 @@ fn the_probe_reports_a_layout_failure() {
     assert!(!probe.available);
     assert_eq!(probe.current_group, -1);
     assert_eq!((probe.record_version.as_str(), probe.xtest_version.as_str(), probe.xkb_version.as_str()), ("—", "—", "—"));
-    assert!(probe.error.contains("русская"));
+    assert!(probe.error.contains("EN, UA, RU"));
 }
 
 #[test]
@@ -2987,385 +2992,6 @@ fn the_default_job_starter_runs_the_mask_off_the_hook_thread() {
 
 /// Random sequences of keys and engine calls dumped from the Python backend: after each step everything the fake and the
 /// backend's books hold must be what the Python's held, down to the moment of the fake clock.
-mod golden {
-    use std::io::{BufRead, BufReader};
-    use std::path::PathBuf;
-
-    use flate2::read::GzDecoder;
-    use serde_json::{Value, json};
-
-    use super::*;
-
-    const DEFAULT_GOLDEN_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.t/golden");
-
-    fn golden_file() -> PathBuf {
-        let root = std::env::var("KS_GOLDEN_DIR").unwrap_or_else(|_| DEFAULT_GOLDEN_DIR.to_owned());
-        PathBuf::from(root).join("windows_backend").join("sequences.jsonl.gz")
-    }
-
-    fn number(value: &Value) -> i64 {
-        value.as_i64().unwrap_or_else(|| panic!("not a number: {value}"))
-    }
-
-    fn flag(value: &Value) -> bool {
-        value.as_bool().unwrap_or_else(|| panic!("not a flag: {value}"))
-    }
-
-    fn text(value: &Value) -> String {
-        value.as_str().unwrap_or_else(|| panic!("not a text: {value}")).to_owned()
-    }
-
-    fn numbers(value: &Value) -> Vec<i64> {
-        value.as_array().unwrap().iter().map(number).collect()
-    }
-
-    fn stroke(value: &Value) -> KeyEvent {
-        KeyEvent {
-            pressed: true,
-            keycode: number(&value["keycode"]).low::<u32>(),
-            key_name: "k".to_owned(),
-            character: text(&value["character"]),
-            characters: value["characters"].as_array().unwrap().iter().map(text).collect(),
-            group: number(&value["group"]).low::<i32>(),
-            state: number(&value["state"]).low::<u32>(),
-            timestamp: 100,
-            ..KeyEvent::default()
-        }
-    }
-
-    fn strokes(value: &Value) -> Vec<KeyEvent> {
-        value.as_array().unwrap().iter().map(stroke).collect()
-    }
-
-    fn error_text(error: &BackendError) -> String {
-        match error {
-            BackendError::Failed(message) => format!("err:{message}"),
-            BackendError::LayoutSwitchUnconfirmed { message, group } => format!("err:{message}|group={group}"),
-        }
-    }
-
-    fn selection_error_text(error: &SelectionError) -> String {
-        match error {
-            SelectionError::Refused(refused) => format!("refused:{}", refused.reason.as_str()),
-            SelectionError::Failed(error) => error_text(error),
-        }
-    }
-
-    fn answer(value: &Value) -> Result<Option<SelectedText>, SelectionError> {
-        match value.as_str() {
-            None => Ok(None),
-            Some("raise") => Err(provider_gone()),
-            Some("refused:read_only") => Err(refusing(RefusalReason::ReadOnly)),
-            Some("refused:no_selection") => Err(refusing(RefusalReason::NoSelection)),
-            Some(text) => Ok(Some(selected_by(SOURCE_UIA, text))),
-        }
-    }
-
-    fn set_field(api: &FakeWindowsAPI, reader: &SharedScript, name: &str, value: &Value) {
-        let mut state = api.state();
-        let mut script = reader.lock().unwrap();
-        match name {
-            "current_layout" => state.current_layout = number(value),
-            "foreground" => state.foreground = number(value),
-            "ticks" => state.ticks = number(value),
-            "send_count" => state.send_count = value.as_u64().map(ks_cast::To::to::<usize>),
-            "accept_switch" => state.accept_switch = flag(value),
-            "apply_switch" => state.apply_switch = flag(value),
-            "released" => state.released_keys = numbers(value).into_iter().map(ks_cast::To::low::<u32>).collect(),
-            "window_class" => {
-                let foreground = state.foreground;
-                state.window_classes.insert(foreground, text(value));
-            }
-            "caret" => state.caret = flag(value),
-            "copied" => state.copied = Some(text(value)),
-            "copies" => state.copies = flag(value),
-            "copy_delay" => state.copy_delay = number(value).to::<usize>(),
-            "busy_reads" => state.busy_reads = number(value).to::<usize>(),
-            "busy_texts" => state.busy_texts = number(value).to::<usize>(),
-            "saved_complete" => state.saved.complete = flag(value),
-            "restores" => state.restores = value.as_array().unwrap().iter().map(flag).collect(),
-            "last_input" => state.last_input = number(value),
-            "input_times" => state.input_times = numbers(value),
-            "answer" => script.answer = answer(value),
-            "editable" => {
-                script.editable = if value.is_string() { Err(provider_gone()) } else { Ok(flag(value)) };
-            }
-            "shown" => script.shown = value.as_str().map(str::to_owned),
-            "late" => script.late = number(value).to::<usize>(),
-            "factory_fails" => script.unavailable = flag(value),
-            other => panic!("no such field: {other}"),
-        }
-    }
-
-    fn set_filter(subject: &WindowsBackend, mode: &str) {
-        match mode {
-            "none" => subject.set_key_filter(None),
-            "defer" => subject.set_key_filter(Some(Arc::new(|event: &KeyEvent| {
-                if matches!(event.key_name.as_str(), "Return" | "Tab") && event.state == 0 {
-                    KeyDisposition::Defer
-                } else {
-                    KeyDisposition::Pass
-                }
-            }))),
-            _ => subject.set_key_filter(Some(Arc::new(|event: &KeyEvent| {
-                if matches!(event.key_name.as_str(), "Pause" | "Return") {
-                    KeyDisposition::Consume
-                } else {
-                    KeyDisposition::Pass
-                }
-            }))),
-        }
-    }
-
-    fn inject(subject: &WindowsBackend, op: &Value) -> Value {
-        let (all, late, trailing) = (strokes(&op["strokes"]), strokes(&op["late"]), strokes(&op["trailing"]));
-        let boundary = (!op["boundary"].is_null()).then(|| stroke(&op["boundary"]));
-        let outcome = subject.inject_correction(Injection {
-            strokes: &all,
-            target_group: number(&op["target"]).low::<i32>(),
-            boundary: boundary.as_ref(),
-            source_group: op["source"].as_i64().map(ks_cast::To::low::<i32>),
-            late: &late,
-            trailing: &trailing,
-            kept_tail: number(&op["kept_tail"]).to::<usize>(),
-            erased: op["erased"].as_u64().map(ks_cast::To::to::<usize>),
-            mode: "boundary",
-        });
-        outcome.map_or_else(|error| json!(error_text(&error)), |count| json!(count))
-    }
-
-    fn step(subject: &WindowsBackend, api: &FakeWindowsAPI, reader: &SharedScript, op: &Value) -> Value {
-        let backend_result = |outcome: Result<i32, BackendError>| outcome.map_or_else(|error| json!(error_text(&error)), |count| json!(count));
-        match op["op"].as_str().unwrap() {
-            "key" => json!(subject.handle_native(NativeKeyEvent {
-                pressed: flag(&op["pressed"]),
-                virtual_key: number(&op["vk"]).low::<u32>(),
-                scan_code: number(&op["scan"]).low::<u32>(),
-                extended: flag(&op["extended"]),
-                injected: flag(&op["injected"]),
-                timestamp: number(&op["ts"]),
-                replayed: flag(&op["replayed"]),
-                foreign: flag(&op["foreign"]),
-                wheel: false,
-            })),
-            "hold" => {
-                subject.hold_input();
-                Value::Null
-            }
-            "release" => backend_result(subject.release_input()),
-            "complete" => backend_result(subject.complete_action(flag(&op["deliver"]))),
-            "filter" => {
-                set_filter(subject, op["mode"].as_str().unwrap());
-                Value::Null
-            }
-            "inject" => inject(subject, op),
-            "switch" => subject
-                .switch_group(number(&op["group"]).low::<i32>())
-                .map_or_else(|error| json!(error_text(&error)), |()| Value::Null),
-            "group" => backend_result(subject.current_group()),
-            "focused" => subject
-                .focused_window()
-                .map_or(Value::Null, |focus| json!([focus.window, i32::from(focus.own), i32::from(focus.isolated_layout)])),
-            "probe" => {
-                let probe = subject.probe();
-                json!([i32::from(probe.available), probe.xkb_version, probe.current_group, probe.error])
-            }
-            "delay" => {
-                let report = subject.take_input_delay().unwrap();
-                let gap = subject.take_hook_gap().map_or(Value::Null, |gap| json!([gap.late_ms, gap.callback_ms]));
-                json!([
-                    report.keys,
-                    report.late_keys,
-                    report.worst_late_ms,
-                    report.slow_callbacks,
-                    report.worst_callback_ms,
-                    report.unstamped_keys,
-                    report.foreign_keys,
-                    gap
-                ])
-            }
-            "unseen" => json!(subject.take_unseen_input().unwrap()),
-            "read_selection" => match subject.read_selection("Notepad", number(&op["window"])) {
-                Ok(selected) => json!([selected.text, selected.source]),
-                Err(error) => json!(selection_error_text(&error)),
-            },
-            "replace_selection" => {
-                let selected = selected_by(op["source"].as_str().unwrap(), op["selected"].as_str().unwrap());
-                let final_group = op["final"].as_i64().map(ks_cast::To::low::<i32>);
-                match subject.replace_selection(&selected, op["replacement"].as_str().unwrap(), final_group) {
-                    Ok(reselected) => json!(reselected),
-                    Err(error) => json!(selection_error_text(&error)),
-                }
-            }
-            "stop" => {
-                subject.stop();
-                Value::Null
-            }
-            "set" => {
-                set_field(api, reader, op["name"].as_str().unwrap(), &op["value"]);
-                Value::Null
-            }
-            other => panic!("no such step: {other}"),
-        }
-    }
-
-    fn sorted_keys(keys: &KeySet) -> Vec<u32> {
-        let mut sorted = keys.0.clone();
-        sorted.sort_unstable();
-        sorted
-    }
-
-    fn input_json(item: &NativeInput) -> Value {
-        json!([
-            i32::from(item.pressed),
-            item.virtual_key,
-            item.scan_code,
-            i32::from(item.extended),
-            i32::from(item.synthetic),
-            i32::from(item.replayed),
-            i32::from(item.unicode),
-            i32::from(item.foreign)
-        ])
-    }
-
-    fn event_json(event: &KeyEvent) -> Value {
-        json!([
-            i32::from(event.pressed),
-            event.keycode,
-            event.key_name,
-            event.character,
-            event.characters,
-            event.group,
-            event.state,
-            event.timestamp,
-            i32::from(event.synthetic),
-            i32::from(event.deferred),
-            i32::from(event.foreign)
-        ])
-    }
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
-
-    /// Everything observable, in the form the generator wrote it; what a step changed in the fake is taken from it.
-    fn observed(subject: &WindowsBackend, api: &FakeWindowsAPI, events: &Collected, clock: &FakeClock) -> Value {
-        let mut state = api.state();
-        let sent: Vec<Value> = state.sent.drain(..).map(|batch| batch.iter().map(input_json).collect()).collect();
-        let requests = std::mem::take(&mut state.requests);
-        let written: Vec<Value> = state
-            .written
-            .drain(..)
-            .map(|contents| contents.formats.iter().map(|(item, data)| json!([item, hex(data)])).collect())
-            .collect();
-        drop(state);
-        let delivered: Vec<Value> = events.lock().unwrap().drain(..).map(|event| event_json(&event)).collect();
-        let inner = &subject.inner;
-        let hold = inner.hold.lock().unwrap();
-        let hook = inner.hook.lock().unwrap();
-        let unseen = inner.unseen.lock().unwrap();
-        let held: Vec<Value> = hold
-            .held
-            .iter()
-            .map(|item| {
-                json!([
-                    i32::from(item.pressed),
-                    item.virtual_key,
-                    item.scan_code,
-                    i32::from(item.foreign),
-                    i32::from(item.replayed)
-                ])
-            })
-            .collect();
-        json!({
-            "sent": sent,
-            "events": delivered,
-            "requests": requests,
-            "written": written,
-            "now": *clock.now.lock().unwrap(),
-            "holding": i32::from(hold.holding),
-            "held": held,
-            "deferred": hold.deferred_action.map(|action| action.virtual_key),
-            "prior": sorted_keys(&hold.action_prior_keys),
-            "pressed": sorted_keys(&hook.pressed),
-            "consumed": sorted_keys(&hook.consumed_keys),
-            "caps": i32::from(inner.caps_lock.load(Ordering::Relaxed)),
-            "epoch": inner.pointer_epoch.load(Ordering::Relaxed),
-            "hold_epoch": hold.hold_pointer_epoch,
-            "hold_window": hold.hold_window,
-            "unseen": [unseen.unseen_input, unseen.unseen_times.iter().collect::<Vec<_>>(), unseen.unseen_reported],
-        })
-    }
-
-    fn replay(scenario: &Value) {
-        let api = FakeWindowsAPI::with_clipboard();
-        {
-            let mut state = api.state();
-            state.scripted_translation = true;
-            state.window_owners = HashMap::from([(300, 4242), (301, 7777), (302, 0)]);
-            state.process_id = 7777;
-        }
-        let clock = FakeClock::stepping(scenario["step"].as_f64().unwrap());
-        let reader = script(|_| {});
-        let subject = backend_with(&api, clock.clone(), Arc::clone(&reader));
-        let events = collected();
-        subject.set_listener(Some(collecting(&events)));
-        if flag(&scenario["reenter"]) {
-            let inner = Arc::clone(&subject.inner);
-            let fake = Arc::clone(&api);
-            api.state().on_send = Some(Arc::new(move |inputs: &[NativeInput]| {
-                let count = fake.state().send_count.unwrap_or(inputs.len()).min(inputs.len());
-                for item in &inputs[..count] {
-                    let virtual_key = if item.virtual_key != 0 {
-                        item.virtual_key
-                    } else if item.unicode {
-                        VK_PACKET
-                    } else {
-                        VK_A
-                    };
-                    let scan_code = if item.scan_code != 0 { item.scan_code } else { SCAN_CODE_A };
-                    inner.handle_native(NativeKeyEvent {
-                        replayed: item.replayed,
-                        foreign: item.foreign,
-                        ..NativeKeyEvent::new(item.pressed, virtual_key, scan_code, item.extended, item.synthetic, 1)
-                    });
-                }
-            }));
-        }
-        let seed = &scenario["seed"];
-        for (index, op) in scenario["ops"].as_array().unwrap().iter().enumerate() {
-            let result = step(&subject, &api, &reader, op);
-            let expect = &op["expect"];
-            // The Python's stop raises where the trait's stop has no error to give; what it did is the same.
-            if op["op"] != "stop" {
-                assert_eq!(result, expect["result"], "result, seed {seed}, step {index}: {op}");
-            }
-            let state = json!(subject.normalized_state());
-            assert_eq!(state, expect["state"], "state, seed {seed}, step {index}: {op}");
-            let seen = observed(&subject, &api, &events, &clock);
-            for (name, value) in seen.as_object().unwrap() {
-                assert_eq!(value, &expect[name], "{name}, seed {seed}, step {index}: {op}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_python_sequences_replay_alike() {
-        let path = golden_file();
-        let Ok(file) = std::fs::File::open(&path) else {
-            eprintln!("skipped: no golden sequences at {}", path.display());
-            return;
-        };
-        let mut scenarios = 0;
-        for line in BufReader::new(GzDecoder::new(file)).lines() {
-            let scenario: Value = serde_json::from_str(&line.unwrap()).unwrap();
-            replay(&scenario);
-            scenarios += 1;
-        }
-        assert!(scenarios > 0, "empty golden file");
-        eprintln!("replayed {scenarios} sequences");
-    }
-}
 
 #[test]
 fn every_key_with_a_name_has_the_engines_name() {
@@ -4410,12 +4036,11 @@ fn remote_backend(interval_ms: Option<i64>) -> (Arc<FakeWindowsAPI>, Arc<FakeClo
     "TeamViewer".clone_into(&mut api.state().application);
     let clock = FakeClock::stepping(0.0);
     let subject = backend_with(&api, clock.clone(), script(|_| {}));
-    if let Some(interval_ms) = interval_ms {
+    if let Some(_interval_ms) = interval_ms {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let name = format!("ks-win-remote-{}-{}.json", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         // Never written: the value lives in memory only.
         let settings = Arc::new(SettingsStore::new(Some(std::env::temp_dir().join(name))));
-        settings.write(APPLICATIONS_REMOTE_KEY_INTERVAL_MS, interval_ms, false).unwrap();
         subject.use_settings(settings);
     }
     (api, clock, subject)
@@ -4479,20 +4104,7 @@ fn a_correction_goes_into_a_remote_control_window_key_by_key_with_the_keys_of_th
 }
 
 #[test]
-fn a_pause_of_nothing_types_the_burst_and_the_setting_keeps_to_its_range() {
-    let strokes = [key_event()];
-    let (api, clock, subject) = remote_backend(Some(0));
-    api.state().current_layout = RUSSIAN_HKL;
-    subject.inject_correction(injection(&strokes, 1)).unwrap();
-    assert!(!subject.typed_key_by_key());
-    assert_eq!(api.sent().len(), 1);
-    assert!(clock.sleeps.lock().unwrap().is_empty());
-    // A value past either end is taken as that end: below none is a burst, above the longest is the longest.
-    assert_eq!(remote_backend(Some(-3)).2.inner.typing_pace(), None);
-    let longest = REMOTE_KEY_INTERVAL_MAX_MS.to::<f64>() / MILLISECONDS_PER_SECOND;
-    assert_eq!(remote_backend(Some(REMOTE_KEY_INTERVAL_MAX_MS * 10)).2.inner.typing_pace(), Some(longest));
-    assert_eq!(remote_backend(Some(25)).2.inner.typing_pace(), Some(0.025));
-    // No settings given: the shipped value.
+fn the_remote_control_pause_uses_default_interval() {
     assert_eq!(remote_backend(None).2.inner.typing_pace(), Some(default_pause()));
 }
 

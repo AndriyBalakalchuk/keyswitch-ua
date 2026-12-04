@@ -10,9 +10,11 @@ pub const ALT_MASK: u32 = 1 << 3;
 pub const SUPER_MASK: u32 = 1 << 6;
 /// The keyboard event pair (down, up) `complete_action` sends for one key.
 pub const COMPLETED_ACTION_EVENT_COUNT: i32 = 2;
-/// Language layout groups the application works with: 0 (EN) and 1 (RU). A third language would need
-/// a third physical layout group, which nothing supports yet.
-pub const LAYOUT_GROUP_COUNT: i32 = 2;
+/// Minimum and maximum supported layout groups (EN, UA, RU).
+pub const MIN_LAYOUT_GROUP_COUNT: usize = 2;
+pub const MAX_LAYOUT_GROUP_COUNT: usize = 3;
+/// Default upper bound for layout groups handled by platform backends.
+pub const LAYOUT_GROUP_COUNT: i32 = 3;
 /// Layout group a synthetic pointer event carries: it belongs to no layout.
 pub const POINTER_EVENT_GROUP: i32 = -1;
 /// Key name of the event a turned mouse wheel or a touchpad scroll gives (Ctrl+wheel zooms, Shift+wheel scrolls sideways).

@@ -7,7 +7,7 @@ use ks_text::pystr;
 
 /// launchd reads every property list in this directory when the user logs in.
 const LAUNCH_AGENTS_DIRECTORY: &str = "Library/LaunchAgents";
-pub const AUTOSTART_LABEL: &str = "io.github.olegius88.KeySwitch";
+pub const AUTOSTART_LABEL: &str = "io.github.andriybalakalchuk.KeySwitchUA";
 const HIDDEN_ARGUMENT: &str = "--hidden";
 const BUNDLE_SUFFIX: &str = ".app";
 /// Where programs live on macOS: the system's own and a user's private one; all are read, none is required to exist.

@@ -192,6 +192,10 @@ pub trait InputBackend: Send + Sync {
     fn close(&self);
     fn current_group(&self) -> Result<i32, BackendError>;
     fn switch_group(&self, group: i32) -> Result<(), BackendError>;
+    /// Layout codes of the active OS groups in group-index order, e.g. `["us", "ua", "ru"]`.
+    fn layout_codes(&self) -> Vec<String> {
+        vec!["us".to_owned(), "ua".to_owned()]
+    }
     fn active_application(&self) -> String;
     fn focused_window(&self) -> Option<FocusInfo>;
     /// The window in front as the hook names it for a key (`KeyEvent::window`), where that is not the window

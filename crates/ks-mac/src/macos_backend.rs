@@ -21,7 +21,7 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use ks_backend::constants::{
-    ALT_MASK, COMPLETED_ACTION_EVENT_COUNT, CONTROL_MASK, LAYOUT_GROUP_COUNT, LOCK_MASK, POINTER_EVENT_GROUP, SHIFT_MASK, SUPER_MASK,
+    ALT_MASK, COMPLETED_ACTION_EVENT_COUNT, CONTROL_MASK, LOCK_MASK, POINTER_EVENT_GROUP, SHIFT_MASK, SUPER_MASK,
 };
 use ks_backend::{
     BackendError, BackendProbe, FocusInfo, InputBackend, Injection, KeyDisposition, KeyEvent, KeyFilter, KeyListener, RefusalReason,
@@ -228,14 +228,14 @@ pub fn is_cyrillic(text: &str) -> bool {
     text.chars().next().is_some_and(|first| (CYRILLIC_CODEPOINT_RANGE.0..=CYRILLIC_CODEPOINT_RANGE.1).contains(&first.to::<u32>()))
 }
 
-/// Name the English and the Russian layout, in the engine's group order.
+/// macOS virtual keycode for `s` (`і` in Ukrainian, `ы` in Russian, `s` in US).
+const MAC_CYRILLIC_PROBE_KEYCODE: u32 = 1;
+
+/// Select all supported keyboard layouts (`us`, `ua`, `ru`) installed in macOS, preserving system order.
 ///
-/// The choice is made from what a key actually produces rather than from the identifier, because a layout's name is not a
-/// promise about its script: `ABC`, `US` and `British` are all English, and a Russian layout may be `Russian`, `RussianWin`
-/// or a third-party one.
-pub fn select_source_pair(sources: &[String], translate: &dyn Fn(u32, u32, &str) -> String) -> Result<(String, String), MacBackendError> {
-    let mut english = String::new();
-    let mut russian = String::new();
+/// Requires at least two distinct supported layouts.
+pub fn select_sources(sources: &[String], translate: &dyn Fn(u32, u32, &str) -> String) -> Result<Vec<(String, String)>, MacBackendError> {
+    let mut selected: Vec<(String, String)> = Vec::new();
     let mut seen: Vec<&String> = Vec::new();
     for source in sources {
         if seen.contains(&source) {
@@ -243,16 +243,27 @@ pub fn select_source_pair(sources: &[String], translate: &dyn Fn(u32, u32, &str)
         }
         seen.push(source);
         let character = translate(MAC_SCRIPT_PROBE_KEYCODE, 0, source);
-        if english.is_empty() && pystr::isascii(&character) && pystr::isalpha(&character) {
-            english.clone_from(source);
-        } else if russian.is_empty() && is_cyrillic(&character) {
-            russian.clone_from(source);
+        let code = if pystr::isascii(&character) && pystr::isalpha(&character) {
+            "us"
+        } else if is_cyrillic(&character) {
+            let s_char = translate(MAC_CYRILLIC_PROBE_KEYCODE, 0, source);
+            let lower_id = source.to_ascii_lowercase();
+            if s_char == "і" || s_char == "І" || lower_id.contains("ukrain") {
+                "ua"
+            } else {
+                "ru"
+            }
+        } else {
+            continue;
+        };
+        if !selected.iter().any(|(existing, _)| existing == code) {
+            selected.push((code.to_owned(), source.clone()));
         }
     }
-    if english.is_empty() || russian.is_empty() {
-        return Err(failed("В macOS должны быть включены английская и русская раскладки"));
+    if selected.len() < 2 {
+        return Err(failed("У macOS мають бути увімкнені принаймні дві підтримувані розкладки (EN, UA, RU)"));
     }
-    Ok((english, russian))
+    Ok(selected)
 }
 
 /// Name a key by its position, falling back to the letter it types.
@@ -397,7 +408,7 @@ struct TapThread {
 struct Inner {
     api: Arc<dyn MacAPI>,
     clock: Arc<dyn Clock>,
-    sources: Mutex<Option<(String, String)>>,
+    sources: Mutex<Option<Vec<(String, String)>>>,
     listener: Mutex<Option<KeyListener>>,
     key_filter: Mutex<Option<KeyFilter>>,
     thread: Mutex<Option<TapThread>>,
@@ -479,7 +490,7 @@ impl MacBackend {
         self.inner.tap_revivals.load(Ordering::Relaxed)
     }
 
-    pub fn sources(&self) -> Result<(String, String), MacBackendError> {
+    pub fn sources(&self) -> Result<Vec<(String, String)>, MacBackendError> {
         self.inner.sources()
     }
 
@@ -559,6 +570,13 @@ impl InputBackend for MacBackend {
         self.inner.switch_group(group)
     }
 
+    fn layout_codes(&self) -> Vec<String> {
+        self.inner.sources().map_or_else(
+            |_| vec!["us".to_owned(), "ua".to_owned()],
+            |list| list.into_iter().map(|(code, _)| code).collect(),
+        )
+    }
+
     fn active_application(&self) -> String {
         self.inner.api.active_application()
     }
@@ -616,20 +634,20 @@ impl InputBackend for MacBackend {
 }
 
 impl Inner {
-    fn sources(&self) -> Result<(String, String), MacBackendError> {
-        if let Some(pair) = lock(&self.sources).clone() {
-            return Ok(pair);
+    fn sources(&self) -> Result<Vec<(String, String)>, MacBackendError> {
+        if let Some(list) = lock(&self.sources).clone() {
+            return Ok(list);
         }
         let listed = self.api.input_sources()?;
         let api = self.api.clone();
-        let pair = select_source_pair(&listed, &move |keycode, state, source| api.translate_key(keycode, state, source))?;
-        *lock(&self.sources) = Some(pair.clone());
-        Ok(pair)
+        let list = select_sources(&listed, &move |keycode, state, source| api.translate_key(keycode, state, source))?;
+        *lock(&self.sources) = Some(list.clone());
+        Ok(list)
     }
 
     fn group_for_source(&self, source: &str) -> Result<i32, MacBackendError> {
-        let (english, russian) = self.sources()?;
-        Ok(i32::from(source != english && source == russian))
+        let list = self.sources()?;
+        Ok(list.iter().position(|(_, id)| id == source).map_or(0, ks_cast::To::to::<i32>))
     }
 
     fn current_group(&self) -> Result<i32, MacBackendError> {
@@ -651,15 +669,16 @@ impl Inner {
             return unavailable(TAP_NAME, POST_NAME, "—", PERMISSION_MISSING_MESSAGE.to_owned());
         }
         let answer = (|| -> Result<BackendProbe, MacBackendError> {
-            let (english, russian) = self.sources()?;
+            let list = self.sources()?;
             let group = self.group_for_source(&self.api.current_input_source())?;
+            let names: Vec<&str> = list.iter().map(|(_, id)| id.as_str()).collect();
             Ok(BackendProbe {
                 available: true,
                 session_type: SESSION_TYPE.to_owned(),
                 display: DISPLAY_NAME.to_owned(),
                 record_version: TAP_NAME.to_owned(),
                 xtest_version: POST_NAME.to_owned(),
-                xkb_version: format!("{english},{russian}"),
+                xkb_version: names.join(","),
                 current_group: group,
                 error: String::new(),
             })
@@ -735,14 +754,12 @@ impl Inner {
     }
 
     fn switch_group(&self, group: i32) -> Result<(), MacBackendError> {
-        let (english, russian) = self.sources()?;
-        let source = match group {
-            0 => english,
-            1 => russian,
-            _ => return Err(failed(format!("Неизвестная группа раскладки: {group}"))),
+        let list = self.sources()?;
+        let Some((_, source)) = usize::try_from(group).ok().and_then(|idx| list.get(idx)) else {
+            return Err(failed(format!("Невідома група розкладки: {group}")));
         };
-        if !self.api.select_input_source(&source) {
-            return Err(failed("macOS отказалась переключить раскладку"));
+        if !self.api.select_input_source(source) {
+            return Err(failed("macOS відмовилась перемкнути розкладку"));
         }
         Ok(())
     }
@@ -887,16 +904,15 @@ impl Inner {
                 hold.action_prior_keys.retain(|key| *key != native.keycode);
             }
         }
-        let Ok((english, russian)) = self.sources() else {
+        let Ok(list) = self.sources() else {
             return false;
         };
         let state = self.normalized_state();
-        let characters: Vec<String> = [&english, &russian].iter().map(|source| self.api.translate_key(native.keycode, state, source)).collect();
+        let characters: Vec<String> = list.iter().map(|(_, source)| self.api.translate_key(native.keycode, state, source)).collect();
         let group = self.current_group().unwrap_or(0);
         let character = usize::try_from(group).ok().and_then(|index| characters.get(index)).cloned().unwrap_or_default();
-        // The name comes from the key with no modifier held: under Control the letter types a control code (Control+Z is
-        // \x1a) and under Option another letter, and Ctrl+Alt+Z must still be z.
-        let plain = self.api.translate_key(native.keycode, 0, &english);
+        let latin_source = list.iter().find(|(code, _)| code == "us").map_or_else(|| list[0].1.as_str(), |(_, id)| id.as_str());
+        let plain = self.api.translate_key(native.keycode, 0, latin_source);
         let mut event = KeyEvent {
             pressed: native.pressed,
             keycode: native.keycode,
@@ -1013,8 +1029,9 @@ impl Inner {
     }
 
     fn inject(&self, injection: &Injection<'_>) -> Result<i32, MacBackendError> {
-        self.sources()?;
-        let valid = |group: i32| (0..LAYOUT_GROUP_COUNT).contains(&group);
+        let list = self.sources()?;
+        let group_count = list.len().to::<i32>();
+        let valid = |group: i32| (0..group_count).contains(&group);
         let target_group = injection.target_group;
         if !valid(target_group) {
             return Err(failed(format!("Неизвестная группа раскладки {target_group}")));

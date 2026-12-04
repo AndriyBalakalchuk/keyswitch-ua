@@ -1,11 +1,12 @@
-//! What the settings window and the tray show, apart from any toolkit: shared by the Windows and the macOS
-//! platforms (the Python's `windows_ui_model.py`, `tray_model.py`, `desktop_theme.py`), and the one-time hints of every
-//! platform (`hints`). Safe code only.
+//! Shared UI localization (Ukrainian default + English), minimal tray menu, and manual update view model.
+
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![forbid(unsafe_code)]
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, clippy::disallowed_methods, reason = "temporary: this crate still handles its JSON as untyped trees; step 2c of the strict-json plan types them and removes this")]
 
-pub mod constants;
-pub mod hints;
+pub mod i18n;
 pub mod tray_model;
-pub mod windows_ui_model;
+pub mod update_view;
+
+pub use i18n::{UiLang, UiStrings, strings};
+pub use tray_model::{MenuEntry, TrayAction, TrayState, menu_entries};
+pub use update_view::{NoUpdates, UpdateView, update_view};

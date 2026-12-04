@@ -1,390 +1,50 @@
-//! Values used by the modules of this crate, each once, as in the Python's `constants` folder (the file each group
-//! comes from is named on top of it).
+//! Application-wide configuration constants and defaults.
 
-use crate::settings_file::{HistoryLimit, setting_keys};
-
-// ---- constants/units.py
 pub const BYTES_PER_KIBIBYTE: u64 = 1024;
 pub const BYTES_PER_MEBIBYTE: u64 = BYTES_PER_KIBIBYTE * BYTES_PER_KIBIBYTE;
 
-// ---- constants/file_formats.py
-/// Indentation of the settings and learning files the application keeps for the user.
-pub const USER_DATA_JSON_INDENT: usize = 2;
-/// Decimal places a correction's confidence keeps in the history file.
-pub const HISTORY_CONFIDENCE_DECIMALS: i64 = 2;
-/// `schema_version` of the learning file: 3 keeps a list of rules from the rule window; 2 and older
-/// kept counters of manual conversions and forbidden directions, converted on first load.
-pub const LEARNING_STORE_SCHEMA_VERSION: i64 = 3;
-/// Name suffix of the copy an older learning file is kept as before it is converted.
-pub const LEARNING_STORE_BACKUP_SUFFIX: &str = ".v2-backup";
-/// A settings or learning file that could not be read is moved aside under its name, this suffix
-/// and the local time in `UNREADABLE_FILE_TIME_FORMAT`, so the defaults saved next do not replace it.
-pub const UNREADABLE_FILE_SUFFIX: &str = ".unreadable-";
-pub const UNREADABLE_FILE_TIME_FORMAT: &str = "%Y%m%d-%H%M%S";
-/// The confirmation threshold a learning file of schema 2 was used with unless the settings said
-/// otherwise (the removed `detection.learning_confirmations` defaulted to it): a counter that reached
-/// it acted as a rule and is carried over as one.
-pub const LEGACY_RULE_CONFIRMATIONS_REQUIRED: i64 = 2;
-/// The files the application keeps for the user: the settings in `config_dir()`, the rest in `data_dir()`.
+/// Application folder name under XDG / AppData.
+pub const APP_DIR_NAME_UNIX: &str = "keyswitch-ua";
+pub const APP_DIR_NAME_WINDOWS: &str = "KeySwitchUA";
 pub const SETTINGS_FILE_NAME: &str = "config.json";
-pub const HISTORY_FILE_NAME: &str = "history.jsonl";
-pub const LEARNING_FILE_NAME: &str = "learning.json";
-pub const PERSONAL_WORDS_FILE_NAME: &str = "personal-words.json";
-/// What the one-time hints remember (`ks_ui::hints`): the version that ran last and the hints already shown. It is
-/// not a setting, so a reset of the settings shows none of them again.
-pub const HINTS_FILE_NAME: &str = "hints.json";
 
-// ---- constants/log_files.py
-/// Decimal places kept when a probability, score or confidence is logged.
-pub const LOGGED_SCORE_DECIMALS: i64 = 6;
-/// Rotation budgets: (bytes per file, backup files), excluding the active file.
-pub const DEFAULT_LOG_ROTATION: (u64, u64) = (BYTES_PER_MEBIBYTE, 2);
-/// The diagnostics mode keeps more and larger files because a busy hour of typing fills megabytes.
-pub const TECHNICAL_LOG_ROTATION: (u64, u64) = (5 * BYTES_PER_MEBIBYTE, 5);
-/// Words that look like a password go into the log as stars (`log_privacy)`: a token of at least this many characters,
-/// edge signs aside, that mixes letters and digits, and the word right after one of these words in either layout. The
-/// last few such words are remembered for the records that name them again (a correction, an edit).
-pub const LOG_SECRET_MIN_CHARACTERS: usize = 8;
-pub const LOG_SECRET_REMEMBERED_WORDS: usize = 16;
-pub const LOG_SECRET_MARKERS: [&str; 7] =
-    ["пароль", "пароля", "паролю", "паролем", "пароле", "password", "passwd"];
-/// What a technical record holds besides typed text, which the masking leaves as it is: the event's name, versions,
-/// checksums, the application's name and the states of the models and the field reader.
-pub const LOG_STRUCTURE_KEYS: [&str; 10] = [
-    "event", "schema", "application", "backend", "build_platform", "intent_model", "context_model_status",
-    "language_models", "field_reader_details", "field_reader_status",
-];
-pub const LOG_STRUCTURE_KEY_SUFFIXES: [&str; 5] = ["version", "sha256", "checksum", "_id", "path"];
-/// The record's own word and its readings, masked when the word before it was one of `LOG_SECRET_MARKERS`.
-pub const LOG_WORD_KEYS: [&str; 5] = ["original", "replacement", "literal_head", "alternatives", "word"];
+/// Rotation budget for the minimal lifecycle log (`keyswitch-ua.log`).
+pub const DEFAULT_LOG_ROTATION: (u64, u64) = (512 * BYTES_PER_KIBIBYTE, 1);
 
-// ---- constants/text.py
-/// The engine backs up simple single-key text edits; anything above the Basic Multilingual Plane is
-/// composed text a backspace cannot safely undo alone.
+/// Maximum code point of the Basic Multilingual Plane.
 pub const BASIC_MULTILINGUAL_PLANE_MAX_CODEPOINT: u32 = 0xFFFF;
-/// A string setting value longer than this is shortened (with "...") before it is logged.
-pub const LOGGED_SETTING_VALUE_MAX_CHARACTERS: usize = 80;
-/// The longest selection a selection hotkey changes (layout, case, transliteration). The replacement is typed key by
-/// key, so the bound keeps one press of the hotkey within a moment of typing, and it bounds the read too: UI
-/// Automation, AT-SPI and the clipboard hand over no more than one character past it.
+/// Maximum number of characters converted in a single selection command.
 pub const SELECTION_COMMAND_MAX_CHARACTERS: usize = 1000;
-/// A word counts as typed with Caps Lock on (`пРИВЕТ`: small first letter, capitals after it) only with at least this
-/// many capitals after the first letter: shorter words of that shape are names written that way (`iOS`, `eSIM`), and
-/// the case command takes them through its plain cycle.
-pub const CAPS_LOCK_WORD_MIN_CAPITALS: usize = 4;
-
-// ---- constants/typo.py
-/// The personal dictionary (`personal_words.py)`: a word left as typed this many times is the user's own and never
-/// corrected again; one whose correction the user took back is theirs at once.
-pub const PERSONAL_WORD_MIN_COUNT: i64 = 2;
-/// Most of the user's own words kept, and most words counted on their way there; past either, the entry used longest
-/// ago goes. The file stays well under a mebibyte.
-pub const PERSONAL_WORDS_MAX: usize = 20_000;
-pub const PERSONAL_WORD_COUNTS_MAX: usize = 5_000;
-/// A word is stored as the first hexadecimal digits of the SHA-256 of a per-installation salt and the word: 64 bits,
-/// so two words of a full dictionary share a hash with odds below one in ten billion.
-pub const PERSONAL_WORD_HASH_HEX_CHARACTERS: usize = 16;
-/// Random bytes of the salt, drawn once per installation and kept in the same file.
-pub const PERSONAL_WORD_SALT_BYTES: usize = 16;
-pub const PERSONAL_WORDS_SCHEMA_VERSION: i64 = 1;
-
-// ---- constants/detection.py
-/// Most strokes the engine keeps for one word.
+/// Maximum number of keystrokes remembered for the current/last word.
 pub const MAX_WORD_STROKES: usize = 256;
 
-// ---- constants/keyboard.py
-/// Short label of each language layout group.
-pub const LAYOUT_LABELS: [(i64, &str); 2] = [(0, "EN"), (1, "RU")];
-/// Readable name of each language layout group.
-pub const LAYOUT_NAMES: [(i64, &str); 2] = [(0, "английский (EN)"), (1, "русский (RU)")];
+/// Supported UI language codes.
+pub const LANG_UK: &str = "uk";
+pub const LANG_EN: &str = "en";
+pub const DEFAULT_LANGUAGE: &str = LANG_UK;
 
-// ---- constants/settings_defaults.py
-/// Default of `detection.minimum_length`; every fallback to the setting uses it.
-pub const DEFAULT_MINIMUM_WORD_LENGTH: i64 = 3;
-/// Default of detection.confidence; every fallback to the setting uses it.
-pub const DEFAULT_CONFIDENCE_THRESHOLD: f64 = 2.0;
-/// Default of `detection.pause_delay_seconds`; every fallback to the setting uses it. A word typed in the
-/// wrong layout whose first letters the early switch cannot yet decide is converted after this pause, and
-/// the user watching it waited the whole pause in the middle of the word: 1.5 s until schema 8.
-pub const DEFAULT_PAUSE_DELAY_SECONDS: f64 = 0.7;
-/// The pause delay schema 7 and older seeded the settings file with; such a file adopts the new default once.
-pub const PREVIOUS_DEFAULT_PAUSE_DELAY_SECONDS: f64 = 1.5;
-/// `detection.field_catch_up`: how long a correction may wait for an editor that shows a word a moment after its keys
-/// (a browser or an Electron editor on Windows reports its text late), in milliseconds, or "off". A correction is made
-/// only once the field shows the very word typed; one that never does is left as typed, as before the setting.
-pub const FIELD_CATCH_UP_OFF: &str = "off";
-pub const DEFAULT_FIELD_CATCH_UP: &str = "300";
-/// Default of `detection.early_switch_min_length`; every fallback to the setting uses it.
-pub const DEFAULT_EARLY_SWITCH_MIN_LENGTH: i64 = 4;
-/// Default of history.limit; every fallback to the setting uses it.
-pub const DEFAULT_HISTORY_LIMIT: i64 = 200;
-/// Settings files written by schema 6 carry `early_switch: false` as the seeded default of
-/// the releases that kept the early switch off; loading them adopts the new default once.
-pub const EARLY_SWITCH_DEFAULT_SCHEMA_VERSION: i64 = 7;
-/// Settings files written by schema 7 or older carry the old pause delay as its seeded default; loading
-/// them adopts the shorter one once.
-pub const PAUSE_DELAY_DEFAULT_SCHEMA_VERSION: i64 = 8;
-/// The hotkeys that act on the selected text, by their names under `hotkeys`. A settings file written before they
-/// existed gains them from the defaults when it is merged over them (`config::deep_merge`), so they need no schema
-/// step of their own.
-pub const HOTKEY_SELECTION_LAYOUT: &str = "selection_layout";
-pub const HOTKEY_SELECTION_CASE: &str = "selection_case";
-pub const HOTKEY_SELECTION_TRANSLITERATE: &str = "selection_transliterate";
-/// `detection.layout_switch_key`: the modifier that switches the layout when it is pressed and released alone, named as
-/// every backend names it, or empty for none. None is the default, so that nobody who updates finds a lone Shift
-/// switching the layout. Alt is not offered (a lone Alt opens the menu bar of a Windows program), nor is Caps Lock (it
-/// would also toggle capitals).
-pub const DEFAULT_LAYOUT_SWITCH_KEY: &str = "";
-/// `detection.layout_switch_key` naming either Shift: the left one and the right one each switch the layout.
-pub const EITHER_SHIFT_KEY: &str = "Shift";
-/// The two keys `EITHER_SHIFT_KEY` stands for.
-pub const SHIFT_KEYS: [&str; 2] = ["Shift_L", "Shift_R"];
-/// The keys a lone tap of which can be chosen: the two Shifts and the two Ctrls, named as every backend names them.
-pub const SINGLE_TAP_KEYS: [&str; 4] = [SHIFT_KEYS[0], SHIFT_KEYS[1], "Control_L", "Control_R"];
-pub const LAYOUT_SWITCH_KEYS: [&str; 5] = [EITHER_SHIFT_KEY, SINGLE_TAP_KEYS[0], SINGLE_TAP_KEYS[1], SINGLE_TAP_KEYS[2], SINGLE_TAP_KEYS[3]];
-/// `detection.convert_last_key`: the modifier that does what the conversion hotkey (`hotkeys.convert_last`) does when it is
-/// pressed and released alone, from the four keys of `SINGLE_TAP_KEYS`, or empty for none, the default. One key is never
-/// both: the settings windows refuse it, and the engine leaves a file that names one key twice (or a Shift where the layout
-/// switch key is either Shift) to the layout switch key.
-pub const DEFAULT_CONVERT_LAST_KEY: &str = "";
-pub const CONVERT_LAST_KEYS: [&str; 4] = SINGLE_TAP_KEYS;
-/// `detection.double_tap_converts`: two taps of the layout switch key in quick succession do what the conversion hotkey
-/// does, or what the selection hotkey of the layout does when text is selected; the layout the first tap switched is taken
-/// back first. Off by default, so that an update changes nothing; a new installation turns it on
-/// (`NEW_INSTALLATION_SETTINGS`).
-pub const DEFAULT_DOUBLE_TAP_CONVERTS: bool = false;
-/// `detection.both_shifts_toggle`: both Shifts pressed together and released with no other key turn the automatic
-/// switching off or on, as the hotkey `hotkeys.toggle` does, unless the system itself does something with that chord. Off
-/// by default; a new installation turns it on.
-pub const DEFAULT_BOTH_SHIFTS_TOGGLE: bool = false;
-/// `general.hints`: the one-time hints about what the program can do (`ks_ui::hints`). A settings file written before
-/// it existed gains it from the defaults, as the selection hotkeys do.
-pub const HINTS_SETTING: &str = "general.hints";
-/// What a new installation of KeySwitch sets over the shipped defaults, on its first start
-/// (`installation::give_new_installation_keys`): a lone tap of either Shift switches the layout, two taps convert the
-/// word, both Shifts pause. The defaults themselves stay as they were, so that an update, with or without a settings
-/// file, changes nothing; and the values are written into the new installation's settings file, so that a later change of
-/// the defaults does not move them either.
-pub const NEW_INSTALLATION_LAYOUT_SWITCH_KEY: &str = EITHER_SHIFT_KEY;
-pub const NEW_INSTALLATION_DOUBLE_TAP_CONVERTS: bool = true;
-pub const NEW_INSTALLATION_BOTH_SHIFTS_TOGGLE: bool = true;
-/// `applications.remote_key_interval_ms`: the pause after each key of a correction typed into a window of a remote-control
-/// or virtual-machine client on Windows (`ks_win::constants::REMOTE_INPUT_APPLICATIONS`), in milliseconds; 0 types it in
-/// one burst, as every other window gets it. No settings window shows it. A correction typed in one call reached a Linux
-/// desktop controlled through TeamViewer with letters lost and a later one repeated. 15 ms keeps a twelve-letter word
-/// with its boundary (26 keys) under 0.4 s, and it is about one tick of the default system timer: a shorter pause was
-/// no pause to count on before the high-resolution timer `thread::sleep` uses since Windows 10 1803.
+/// Supported conversion trigger modes.
+pub const MODE_DOUBLE_SHIFT: &str = "double_shift";
+pub const MODE_DOUBLE_SHIFT_L: &str = "double_shift_l";
+pub const MODE_DOUBLE_SHIFT_R: &str = "double_shift_r";
+pub const MODE_DOUBLE_CTRL: &str = "double_ctrl";
+pub const MODE_CUSTOM: &str = "custom";
+pub const DEFAULT_CONVERT_MODE: &str = MODE_DOUBLE_SHIFT;
+
+pub const ALL_CONVERT_MODES: [&str; 5] = [
+    MODE_DOUBLE_SHIFT,
+    MODE_DOUBLE_SHIFT_L,
+    MODE_DOUBLE_SHIFT_R,
+    MODE_DOUBLE_CTRL,
+    MODE_CUSTOM,
+];
+
+/// Default custom hotkey when switching to custom mode on macOS vs Windows/Linux.
+pub const DEFAULT_CUSTOM_HOTKEY_MACOS: &str = "Ctrl+Alt+K";
+pub const DEFAULT_CUSTOM_HOTKEY_OTHER: &str = "Pause";
+
+/// Default excluded applications (password managers).
+pub const DEFAULT_EXCLUDED_APPLICATIONS: [&str; 3] = ["keepassxc", "1password", "bitwarden"];
+
+/// Default inter-key pause (ms) for remote-control windows on Windows.
 pub const DEFAULT_REMOTE_KEY_INTERVAL_MS: i64 = 15;
-/// Settings the Python program never had. Each default leaves the engine as the Python's was in what the traces of the
-/// Python's engine type (`detection.remember_retyped` acts only on a word converted, erased and typed again as first
-/// typed, which none of them does; `applications.remote_key_interval_ms` is read by the Windows backend alone), so those
-/// traces hold none of these keys and name the defaults without them (`settings_diagnostics::defaults_sha256`).
-pub const SETTINGS_SINCE_PYTHON: [&str; 7] = [
-    DETECTION_LAYOUT_SWITCH_KEY.path(),
-    DETECTION_CONVERT_LAST_KEY.path(),
-    DETECTION_DOUBLE_TAP_CONVERTS.path(),
-    DETECTION_BOTH_SHIFTS_TOGGLE.path(),
-    HINTS_SETTING,
-    DETECTION_REMEMBER_RETYPED.path(),
-    APPLICATIONS_REMOTE_KEY_INTERVAL_MS.path(),
-];
-/// Their defaults are the ones Punto Switcher has for the same commands, so a user coming from it finds them where
-/// the hands expect; none of them is taken by another hotkey here.
-pub const DEFAULT_SELECTION_LAYOUT_HOTKEY: &str = "Shift+Pause";
-pub const DEFAULT_SELECTION_CASE_HOTKEY: &str = "Alt+Pause";
-pub const DEFAULT_SELECTION_TRANSLITERATE_HOTKEY: &str = "Alt+Scroll_Lock";
-/// `hotkeys.convert_last`, the manual conversion and its double press that offers a rule: Pause.
-pub const HOTKEY_CONVERT_LAST: &str = "convert_last";
-pub const DEFAULT_CONVERT_LAST_HOTKEY: &str = "Pause";
-/// A Mac keyboard has neither Pause nor Scroll Lock, and the macOS backend names no such key. There the conversion and
-/// the selection hotkeys default to Control+Option with a letter, the modifiers of the shipped toggle and undo hotkeys.
-/// `config::default_settings` puts them in place of the others on macOS.
-pub const MACOS_HOTKEY_DEFAULTS: [(&str, &str); 4] = [
-    (HOTKEY_CONVERT_LAST, "Ctrl+Alt+K"),
-    (HOTKEY_SELECTION_LAYOUT, "Ctrl+Alt+L"),
-    (HOTKEY_SELECTION_CASE, "Ctrl+Alt+U"),
-    (HOTKEY_SELECTION_TRANSLITERATE, "Ctrl+Alt+T"),
-];
-/// The macOS defaults are schema 9: there the conversion hotkey became Control+Option+K, and a file of an older schema
-/// that holds Pause, the seeded default, takes it once. The other systems keep Pause and stay at schema 8.
-pub const MACOS_CONVERT_HOTKEY_SCHEMA_VERSION: i64 = 9;
-
-/// Every setting of the program, one per line, in the order of `DEFAULT_SETTINGS`: the constant that names it, its variant
-/// of `SettingChange`, the type its value has, and its dotted path. A setting added to `DEFAULT_SETTINGS` gets its line here
-/// and nothing else: the test of the table in `settings_file` fails until both are there.
-macro_rules! for_each_setting {
-    ($with:ident) => {
-        $with! {
-            SCHEMA_VERSION, SchemaVersion, i64, "schema_version";
-            ENABLED, Enabled, bool, "enabled";
-            GENERAL_START_HIDDEN, GeneralStartHidden, bool, "general.start_hidden";
-            GENERAL_CLOSE_TO_TRAY, GeneralCloseToTray, bool, "general.close_to_tray";
-            GENERAL_AUTOSTART, GeneralAutostart, bool, "general.autostart";
-            GENERAL_NOTIFICATIONS, GeneralNotifications, bool, "general.notifications";
-            GENERAL_SOUND, GeneralSound, bool, "general.sound";
-            GENERAL_KEEP_HISTORY, GeneralKeepHistory, bool, "general.keep_history";
-            GENERAL_HINTS, GeneralHints, bool, "general.hints";
-            DETECTION_LAYOUTS, DetectionLayouts, Vec<String>, "detection.layouts";
-            DETECTION_LANGUAGE_MODELS, DetectionLanguageModels, Vec<String>, "detection.language_models";
-            DETECTION_MINIMUM_LENGTH, DetectionMinimumLength, i64, "detection.minimum_length";
-            DETECTION_CONFIDENCE, DetectionConfidence, f64, "detection.confidence";
-            DETECTION_CORRECT_ON_PAUSE, DetectionCorrectOnPause, bool, "detection.correct_on_pause";
-            DETECTION_PAUSE_DELAY_SECONDS, DetectionPauseDelaySeconds, f64, "detection.pause_delay_seconds";
-            DETECTION_EARLY_SWITCH, DetectionEarlySwitch, bool, "detection.early_switch";
-            DETECTION_EARLY_SWITCH_MIN_LENGTH, DetectionEarlySwitchMinLength, i64, "detection.early_switch_min_length";
-            DETECTION_CORRECT_ON_SPACE, DetectionCorrectOnSpace, bool, "detection.correct_on_space";
-            DETECTION_CORRECT_ON_ENTER, DetectionCorrectOnEnter, bool, "detection.correct_on_enter";
-            DETECTION_CORRECT_ON_TAB, DetectionCorrectOnTab, bool, "detection.correct_on_tab";
-            DETECTION_CORRECT_ON_PUNCTUATION, DetectionCorrectOnPunctuation, bool, "detection.correct_on_punctuation";
-            DETECTION_RESPECT_MANUAL_LAYOUT, DetectionRespectManualLayout, bool, "detection.respect_manual_layout";
-            DETECTION_LAYOUT_SWITCH_KEY, DetectionLayoutSwitchKey, String, "detection.layout_switch_key";
-            DETECTION_CONVERT_LAST_KEY, DetectionConvertLastKey, String, "detection.convert_last_key";
-            DETECTION_DOUBLE_TAP_CONVERTS, DetectionDoubleTapConverts, bool, "detection.double_tap_converts";
-            DETECTION_BOTH_SHIFTS_TOGGLE, DetectionBothShiftsToggle, bool, "detection.both_shifts_toggle";
-            DETECTION_FIX_DOUBLE_CAPITALS, DetectionFixDoubleCapitals, bool, "detection.fix_double_capitals";
-            DETECTION_AGGRESSIVE, DetectionAggressive, bool, "detection.aggressive";
-            DETECTION_CONTEXT_AWARE, DetectionContextAware, bool, "detection.context_aware";
-            DETECTION_CONTEXT_POLICY, DetectionContextPolicy, String, "detection.context_policy";
-            DETECTION_CONTEXT_READ_FIELD, DetectionContextReadField, bool, "detection.context_read_field";
-            DETECTION_HOLD_AFTER_CARET_MOVE, DetectionHoldAfterCaretMove, bool, "detection.hold_after_caret_move";
-            DETECTION_FIELD_CATCH_UP, DetectionFieldCatchUp, String, "detection.field_catch_up";
-            DETECTION_PROTECT_CODE, DetectionProtectCode, bool, "detection.protect_code";
-            DETECTION_INTENT_MODEL_ENABLED, DetectionIntentModelEnabled, bool, "detection.intent_model_enabled";
-            DETECTION_CORRECT_TYPOS, DetectionCorrectTypos, bool, "detection.correct_typos";
-            DETECTION_CORRECT_TYPOS_ENGLISH, DetectionCorrectTyposEnglish, bool, "detection.correct_typos_english";
-            DETECTION_LEARNING, DetectionLearning, bool, "detection.learning";
-            DETECTION_REMEMBER_RETYPED, DetectionRememberRetyped, bool, "detection.remember_retyped";
-            DETECTION_INJECTED_INPUT, DetectionInjectedInput, bool, "detection.injected_input";
-            HOTKEYS_TOGGLE, HotkeysToggle, String, "hotkeys.toggle";
-            HOTKEYS_CONVERT_LAST, HotkeysConvertLast, String, "hotkeys.convert_last";
-            HOTKEYS_UNDO, HotkeysUndo, String, "hotkeys.undo";
-            HOTKEYS_SELECTION_LAYOUT, HotkeysSelectionLayout, String, "hotkeys.selection_layout";
-            HOTKEYS_SELECTION_CASE, HotkeysSelectionCase, String, "hotkeys.selection_case";
-            HOTKEYS_SELECTION_TRANSLITERATE, HotkeysSelectionTransliterate, String, "hotkeys.selection_transliterate";
-            APPLICATIONS_TELEGRAM_QUOTE_MENTION, ApplicationsTelegramQuoteMention, bool, "applications.telegram_quote_mention";
-            APPLICATIONS_REMOTE_KEY_INTERVAL_MS, ApplicationsRemoteKeyIntervalMs, i64, "applications.remote_key_interval_ms";
-            EXCLUSIONS_APPLICATIONS, ExclusionsApplications, Vec<String>, "exclusions.applications";
-            EXCLUSIONS_WORDS, ExclusionsWords, Vec<String>, "exclusions.words";
-            APPEARANCE_THEME, AppearanceTheme, String, "appearance.theme";
-            APPEARANCE_SHOW_INDICATOR, AppearanceShowIndicator, bool, "appearance.show_indicator";
-            APPEARANCE_INDICATOR_STYLE, AppearanceIndicatorStyle, String, "appearance.indicator_style";
-            UPDATES_CHECK_AUTOMATICALLY, UpdatesCheckAutomatically, bool, "updates.check_automatically";
-            UPDATES_INSTALL_AUTOMATICALLY, UpdatesInstallAutomatically, bool, "updates.install_automatically";
-            DIAGNOSTICS_TECHNICAL_LOGGING, DiagnosticsTechnicalLogging, bool, "diagnostics.technical_logging";
-            HISTORY_LIMIT, HistoryLimit, HistoryLimit, "history.limit";
-        }
-    };
-}
-pub(crate) use for_each_setting;
-for_each_setting!(setting_keys);
-
-pub use shipped::DEFAULT_SETTINGS;
-
-mod shipped {
-#![expect(clippy::disallowed_types, clippy::disallowed_macros, clippy::disallowed_methods, reason = "the shipped settings are the literal JSON of the file they seed")]
-use super::{
-    DEFAULT_BOTH_SHIFTS_TOGGLE, DEFAULT_DOUBLE_TAP_CONVERTS, DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_CONVERT_LAST_HOTKEY, DEFAULT_CONVERT_LAST_KEY, DEFAULT_EARLY_SWITCH_MIN_LENGTH, DEFAULT_FIELD_CATCH_UP, DEFAULT_HISTORY_LIMIT,
-    DEFAULT_LAYOUT_SWITCH_KEY, DEFAULT_MINIMUM_WORD_LENGTH, DEFAULT_PAUSE_DELAY_SECONDS, DEFAULT_REMOTE_KEY_INTERVAL_MS, DEFAULT_SELECTION_CASE_HOTKEY,
-    DEFAULT_SELECTION_LAYOUT_HOTKEY, DEFAULT_SELECTION_TRANSLITERATE_HOTKEY, HOTKEY_CONVERT_LAST, HOTKEY_SELECTION_CASE, HOTKEY_SELECTION_LAYOUT,
-    HOTKEY_SELECTION_TRANSLITERATE, PAUSE_DELAY_DEFAULT_SCHEMA_VERSION,
-};
-use serde_json::{json, Map, Value};
-use std::sync::LazyLock;
-
-/// The shipped settings; the persisted file is seeded from it and merged over it. Key order is the file's order.
-pub static DEFAULT_SETTINGS: LazyLock<Map<String, Value>> = LazyLock::new(|| {
-    let value = json!({
-        "schema_version": PAUSE_DELAY_DEFAULT_SCHEMA_VERSION,
-        "enabled": true,
-        "general": {
-            "start_hidden": true,
-            "close_to_tray": true,
-            "autostart": true,
-            "notifications": true,
-            "sound": false,
-            "keep_history": true,
-            // The one-time hints at the caret, the tray icon and in the settings window (HINTS_SETTING).
-            "hints": true,
-        },
-        "detection": {
-            "layouts": ["us", "ru"],
-            "language_models": ["en_US", "ru_RU"],
-            "minimum_length": DEFAULT_MINIMUM_WORD_LENGTH,
-            "confidence": DEFAULT_CONFIDENCE_THRESHOLD,
-            "correct_on_pause": true,
-            "pause_delay_seconds": DEFAULT_PAUSE_DELAY_SECONDS,
-            // On by default since the context-v3 + prefix-v2 pair passed its sealed test in this mode
-            // with no corruption of correctly typed text; one switch away in the settings.
-            "early_switch": true,
-            "early_switch_min_length": DEFAULT_EARLY_SWITCH_MIN_LENGTH,
-            "correct_on_space": true,
-            "correct_on_enter": true,
-            "correct_on_tab": true,
-            "correct_on_punctuation": true,
-            "respect_manual_layout": true,
-            "layout_switch_key": DEFAULT_LAYOUT_SWITCH_KEY,
-            "convert_last_key": DEFAULT_CONVERT_LAST_KEY,
-            "double_tap_converts": DEFAULT_DOUBLE_TAP_CONVERTS,
-            "both_shifts_toggle": DEFAULT_BOTH_SHIFTS_TOGGLE,
-            // A word kept in its layout and typed with two capitals at its start (`ПРивет`, `HEllo`) gets
-            // its second letter lowercase when the lexicon knows the word so written (engine fix_double_capitals).
-            "fix_double_capitals": true,
-            "aggressive": true,
-            "context_aware": true,
-            "context_policy": "assist",
-            "context_read_field": true,
-            "hold_after_caret_move": true,
-            "field_catch_up": DEFAULT_FIELD_CATCH_UP,
-            "protect_code": true,
-            "intent_model_enabled": true,
-            // Typo correction at a word's boundary (typo_correction): one slip in a word nothing knows, undone when
-            // one frequent word is far more likely than any other.
-            "correct_typos": true,
-            // English words are corrected too only when the user asks for it: in technical text and code an unknown
-            // English word is more often an identifier than a slip (constants.typo.TYPO_ENGLISH_LOCALE).
-            "correct_typos_english": false,
-            // Switching rules from the rule window act, and a double press of the conversion hotkey offers one.
-            "learning": true,
-            // A word the program converted by itself, erased with Backspace and typed again as it was first typed, in the
-            // layout it was typed in, becomes a "keep" rule of the user's (engine `settle_erased_layout`).
-            "remember_retyped": true,
-            // Keys other programs inject (remote control, macros, on-screen keyboards) count as typing on this
-            // keyboard. Off: the machine where they are typed has its own switcher, and waiting for their key-ups
-            // held Enter back.
-            "injected_input": false,
-        },
-        "hotkeys": {
-            "toggle": "Ctrl+Alt+P",
-            HOTKEY_CONVERT_LAST: DEFAULT_CONVERT_LAST_HOTKEY,
-            "undo": "Ctrl+Alt+Z",
-            HOTKEY_SELECTION_LAYOUT: DEFAULT_SELECTION_LAYOUT_HOTKEY,
-            HOTKEY_SELECTION_CASE: DEFAULT_SELECTION_CASE_HOTKEY,
-            HOTKEY_SELECTION_TRANSLITERATE: DEFAULT_SELECTION_TRANSLITERATE_HOTKEY,
-        },
-        "applications": {
-            // Per-application input conventions; see app_quirks.
-            "telegram_quote_mention": true,
-            // The pause after each key of a correction typed into a remote-control window (DEFAULT_REMOTE_KEY_INTERVAL_MS).
-            "remote_key_interval_ms": DEFAULT_REMOTE_KEY_INTERVAL_MS,
-        },
-        "exclusions": {
-            "applications": ["keepassxc", "1password", "bitwarden"],
-            "words": [],
-        },
-        "appearance": {
-            "theme": "system",
-            "show_indicator": true,
-            "indicator_style": "letters",
-        },
-        "updates": {
-            "check_automatically": true,
-            "install_automatically": true,
-        },
-        "diagnostics": {
-            "technical_logging": false,
-        },
-        "history": {"limit": DEFAULT_HISTORY_LIMIT},
-    });
-    value.as_object().cloned().expect("the defaults are a literal object above")
-});
-}

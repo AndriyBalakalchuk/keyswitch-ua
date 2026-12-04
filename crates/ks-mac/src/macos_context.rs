@@ -8,7 +8,7 @@
 use ks_cast::To as _;
 use ks_backend::constants::FIELD_CONTEXT_MAX_CHARACTERS as CONTEXT_LIMIT;
 use ks_backend::{
-    FieldContext, FieldRole, ManagedFieldReader, ReaderFailure, RefusalReason, SelectedText, SelectionError, SelectionRefused,
+    FieldContext, FieldReader, FieldRole, ManagedFieldReader, ReaderFailure, RefusalReason, SelectedText, SelectionError, SelectionRefused,
 };
 
 use crate::constants::SOURCE_AX;
@@ -138,6 +138,12 @@ impl<A: AccessibilityAPI> MacFieldReader<A> {
 
     /// Nothing is kept open: every read starts from the focused element.
     pub fn close(&mut self) {}
+}
+
+impl<A: AccessibilityAPI + Send + Sync> FieldReader for MacFieldReader<A> {
+    fn read(&self, application: &str, window: i64) -> Option<FieldContext> {
+        MacFieldReader::read(self, application, window)
+    }
 }
 
 impl<A: AccessibilityAPI> ManagedFieldReader for MacFieldReader<A> {

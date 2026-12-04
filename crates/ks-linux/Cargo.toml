@@ -12,38 +12,11 @@ path = "src/lib.rs"
 name = "keyswitch"
 path = "src/main.rs"
 
-# The end-to-end tests run GTK on the main thread and say themselves when they have nothing to drive.
-[[test]]
-name = "e2e_x11"
-harness = false
-
-[[test]]
-name = "e2e_gtk"
-harness = false
-
-[[test]]
-name = "e2e_package"
-harness = false
-
-[[test]]
-name = "e2e_tray"
-harness = false
-
-[[test]]
-name = "e2e_atspi"
-harness = false
-
-[[test]]
-name = "e2e_wayland"
-harness = false
-
 [dependencies]
 ks-cast.workspace = true
 ks-backend.workspace = true
 ks-config.workspace = true
 ks-text.workspace = true
-ks-lang.workspace = true
-ks-context.workspace = true
 ks-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -51,20 +24,17 @@ serde_json.workspace = true
 x11rb = { version = "0.13", default-features = false, features = ["record", "xtest", "xkb"] }
 # The accessibility bus, through the blocking API.
 zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
-ks-hunspell.workspace = true
-# libxkbcommon is opened at run time, as Hunspell is: the program runs without it.
+# libxkbcommon is opened at run time.
 libloading = "0.8"
 libc = "0.2"
-# The windows: GTK 4 and libadwaita, as the Python's PyGObject windows are. `gdk4-x11` gives the X11 id of a surface.
+# GTK 4 and libadwaita settings window.
 gtk = { package = "gtk4", version = "0.11" }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
 gdk-x11 = { package = "gdk4-x11", version = "0.11" }
-# Unix signals in the main loop, and the desktop entries of installed applications (both moved out of glib and gio).
 glib-unix = "0.22"
 gio-unix = "0.22"
-ks-updates = { path = "../ks-updates" }
-# The names the settings windows of every platform share, and the one-time hints.
-ks-ui = { path = "../ks-ui" }
+ks-updates.workspace = true
+ks-ui.workspace = true
 
 [lints]
 workspace = true

@@ -4,7 +4,6 @@
 #![expect(clippy::disallowed_types, clippy::disallowed_macros, clippy::disallowed_methods, reason = "temporary: these tests still build and read their JSON as untyped trees; step 7 of the strict-json plan types them and removes this")]
 use ks_cast::To as _;
 use std::collections::VecDeque;
-use std::fmt::Display;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -95,14 +94,14 @@ fn release_payload(version: &str, target: UpdateTarget, content: &[u8]) -> Value
         "tag_name": format!("v{version}"),
         "draft": false,
         "prerelease": false,
-        "html_url": format!("https://github.com/olegius88/keyswitch/releases/tag/v{version}"),
+        "html_url": format!("https://github.com/AndriyBalakalchuk/keyswitch-ua/releases/tag/v{version}"),
         "body": "notes",
         "assets": [{
             "name": name,
             "state": "uploaded",
             "size": content.len(),
             "digest": format!("sha256:{}", sha_hex(content)),
-            "browser_download_url": format!("https://github.com/olegius88/keyswitch/releases/download/v{version}/{name}"),
+            "browser_download_url": format!("https://github.com/AndriyBalakalchuk/keyswitch-ua/releases/download/v{version}/{name}"),
         }],
     })
 }
@@ -490,7 +489,7 @@ fn a_newer_installed_version_is_never_downgraded_and_nothing_is_downloaded() {
     assert!(manager.check(true, true));
     let snapshot = manager.snapshot();
     assert_eq!(snapshot.phase, UpdatePhase::Current);
-    assert_eq!(snapshot.message, "Установлена актуальная версия 0.70.0");
+    assert_eq!(snapshot.message, "Встановлено актуальну версію 0.70.0");
     assert_eq!(snapshot.available_version, "");
     assert_eq!(opener.opened(), 1, "only the release feed is read");
     assert!(!manager.install_available());
@@ -524,22 +523,20 @@ fn a_missing_asset_is_an_error_snapshot() {
 }
 
 #[test]
-fn automatic_and_manual_windows_install_paths() {
+fn manual_windows_install_path_never_downloads_automatically() {
     let client = FakeReleaseClient::new(available("1.0.0"));
     let (request, installed) = recording_installer();
-    let automatic = manager("0.4.0", client.clone(), UpdateTarget::WindowsX64).with_install_request(request.clone());
-    assert!(automatic.check(true, true));
-    assert_eq!(automatic.snapshot().phase, UpdatePhase::Installing);
-    assert_eq!(automatic.snapshot().progress, 100);
-    assert_eq!(client.downloads.load(Ordering::SeqCst), 1);
-    assert_eq!(installed.lock().unwrap().len(), 1);
-
     let manual = manager("0.4.0", client.clone(), UpdateTarget::WindowsX64).with_install_request(request);
-    assert!(manual.check(false, true));
+    assert!(manual.check(true, true));
     assert_eq!(manual.snapshot().phase, UpdatePhase::Available);
+    assert_eq!(client.downloads.load(Ordering::SeqCst), 0);
+    assert!(installed.lock().unwrap().is_empty());
+
     assert!(manual.install_available());
     assert_eq!(manual.snapshot().phase, UpdatePhase::Installing);
-    assert_eq!(client.downloads.load(Ordering::SeqCst), 2);
+    assert_eq!(manual.snapshot().progress, 100);
+    assert_eq!(client.downloads.load(Ordering::SeqCst), 1);
+    assert_eq!(installed.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -548,7 +545,9 @@ fn the_arm64_and_x86_builds_install_their_own_updates() {
         let client = FakeReleaseClient::new(checked_release("1.0.0", target, b"p"));
         let (request, _) = recording_installer();
         let manager = manager("0.4.0", client.clone(), target).with_install_request(request);
-        assert!(manager.check(true, true));
+        assert!(manager.check(false, false));
+        assert_eq!(manager.snapshot().phase, UpdatePhase::Available);
+        assert!(manager.install_available());
         assert_eq!(manager.snapshot().phase, UpdatePhase::Installing);
         assert_eq!(*client.latest_targets.lock().unwrap().last().unwrap(), target);
     }
@@ -604,7 +603,7 @@ fn unsupported_closed_and_close_during_download() {
     let client = FakeReleaseClient::new(available("1.0.0"));
     let unsupported = UpdateManager::new("0.4.0", PathBuf::from("u"), client.clone()).unwrap().with_target(None).with_runner(immediate());
     assert!(unsupported.check(false, false));
-    assert!(unsupported.snapshot().message.contains("архитектуру"));
+    assert!(unsupported.snapshot().message.contains("архітектуру"));
 
     let (request, installed) = recording_installer();
     let closed = manager("0.4.0", client.clone(), UpdateTarget::WindowsX64).with_install_request(request.clone());
@@ -618,13 +617,15 @@ fn unsupported_closed_and_close_during_download() {
     let closing = manager("0.4.0", client.clone(), UpdateTarget::WindowsX64).with_install_request(request.clone());
     let handle = closing.clone();
     *client.download_hook.lock().unwrap() = Some(Box::new(move || handle.close()));
-    assert!(closing.check(true, true));
+    assert!(closing.check(false, false));
+    assert!(closing.install_available());
     assert!(installed.lock().unwrap().is_empty());
     *client.download_hook.lock().unwrap() = None;
 
     let closing_check = manager("0.4.0", client.clone(), UpdateTarget::WindowsX64).with_install_request(request);
     let before = client.downloads.load(Ordering::SeqCst);
-    assert!(closing_check.check(true, true));
+    assert!(closing_check.check(false, false));
+    assert!(closing_check.install_available());
     assert_eq!(client.downloads.load(Ordering::SeqCst), before + 1);
 }
 
@@ -634,17 +635,20 @@ fn download_and_install_failures() {
     let (request, _) = recording_installer();
     *client.download_error.lock().unwrap() = Some("disk full".into());
     let download_failure = manager("0.4.0", client.clone(), UpdateTarget::WindowsX64).with_install_request(request);
-    assert!(download_failure.check(true, true));
+    assert!(download_failure.check(false, false));
+    assert!(download_failure.install_available());
     assert!(download_failure.snapshot().message.contains("disk full"));
     *client.download_error.lock().unwrap() = None;
 
     let missing = manager("0.4.0", client.clone(), UpdateTarget::WindowsX64);
-    assert!(missing.check(true, true));
+    assert!(missing.check(false, false));
+    assert!(missing.install_available());
     assert!(missing.snapshot().message.contains("Не настроен"));
 
     let failing: InstallRequest = Arc::new(|_| Err(UpdateError::new("cannot execute")));
     let install_failure = manager("0.4.0", client, UpdateTarget::WindowsX64).with_install_request(failing);
-    assert!(install_failure.check(true, true));
+    assert!(install_failure.check(false, false));
+    assert!(install_failure.install_available());
     assert!(install_failure.snapshot().message.contains("cannot execute"));
     install_failure.installation_failed(&"reported failure");
     assert!(install_failure.snapshot().message.contains("reported failure"));
@@ -658,7 +662,8 @@ fn progress_is_published_in_whole_percent() {
     let messages = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = messages.clone();
     manager.subscribe(Arc::new(move |snapshot| sink.lock().unwrap().push(snapshot.message.clone())));
-    manager.check(true, true);
+    assert!(manager.check(false, false));
+    assert!(manager.install_available());
     let messages = messages.lock().unwrap();
     for expected in ["Загружаем версию 1.0.0: 0%", "Загружаем версию 1.0.0: 42%", "Загружаем версию 1.0.0: 100%", "Запускаем установку версии 1.0.0"] {
         assert!(messages.iter().any(|message| message == expected), "{expected}");
@@ -704,49 +709,6 @@ fn installer_path_and_arguments_are_strict() {
     let failing = |_: &Path, _: &[&str]| -> io::Result<()> { Err(io::Error::other("denied")) };
     assert!(launch_windows_installer(&missing, &failing).is_err());
     std::fs::remove_dir_all(&directory).unwrap();
-}
-
-#[derive(Default)]
-struct CountingController {
-    checks: Mutex<Vec<(bool, bool)>>,
-}
-
-impl UpdateController for CountingController {
-    fn snapshot(&self) -> UpdateSnapshot {
-        UpdateSnapshot::new(UpdatePhase::Idle, "", "0.0.0")
-    }
-    fn subscribe(&self, _callback: UpdateObserver) {}
-    fn check(&self, automatic: bool, install_automatically: bool) -> bool {
-        self.checks.lock().unwrap().push((automatic, install_automatically));
-        true
-    }
-    fn install_available(&self) -> bool {
-        false
-    }
-    fn installation_failed(&self, _error: &dyn Display) {}
-}
-
-#[test]
-fn automatic_checks_follow_the_setting_and_can_be_stopped() {
-    let controller = Arc::new(CountingController::default());
-    assert!(UpdateChecks::start_with(controller.clone(), || false, Duration::from_millis(1), Duration::from_millis(1)).is_none());
-    let checks = UpdateChecks::start_with(controller.clone(), || true, Duration::from_millis(20), Duration::from_millis(20)).unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    checks.stop();
-    let count = controller.checks.lock().unwrap().len();
-    assert!(count >= 2, "{count}");
-    assert!(controller.checks.lock().unwrap().iter().all(|call| *call == (true, false)));
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(controller.checks.lock().unwrap().len() <= count + 1);
-
-    // Stopped before the first delay ends: no check at all.
-    let quiet = Arc::new(CountingController::default());
-    let early = UpdateChecks::start_with(quiet.clone(), || true, Duration::from_secs(60), Duration::from_secs(60)).unwrap();
-    drop(early);
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(quiet.checks.lock().unwrap().is_empty());
-    assert_eq!(constants::UPDATE_CHECK_INITIAL_DELAY, Duration::from_secs(30));
-    assert_eq!(constants::UPDATE_CHECK_INTERVAL, Duration::from_secs(21_600));
 }
 
 #[test]
@@ -876,19 +838,6 @@ fn an_install_needs_an_open_and_free_manager() {
 }
 
 #[test]
-fn checks_stop_when_the_setting_goes_off_after_the_first() {
-    let controller = Arc::new(CountingController::default());
-    let calls = Arc::new(AtomicUsize::new(0));
-    let asked = calls.clone();
-    let checks = UpdateChecks::start_with(controller.clone(), move || asked.fetch_add(1, Ordering::SeqCst) == 0, Duration::from_millis(1), Duration::from_millis(1)).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    checks.stop();
-    assert_eq!(controller.checks.lock().unwrap().len(), 1);
-    let default = UpdateChecks::start(controller, || true).unwrap();
-    default.stop();
-}
-
-#[test]
 fn a_download_into_a_place_that_is_a_file_is_an_error() {
     let directory = temp_dir("download-into-file");
     let blocked = directory.join("blocked");
@@ -955,7 +904,8 @@ fn the_manager_stays_busy_while_an_update_installs() {
     let client = FakeReleaseClient::new(checked_release("1.0.0", UpdateTarget::MacX86_64, b"zip"));
     let (request, installed) = recording_installer();
     let update = manager("0.4.0", client, UpdateTarget::MacX86_64).with_install_request(request);
-    assert!(update.check(true, true));
+    assert!(update.check(false, false));
+    assert!(update.install_available());
     assert_eq!(update.snapshot().phase, UpdatePhase::Installing);
     assert!(!update.check(false, false), "a check would race the install for its files");
     assert!(!update.install_available());
@@ -964,60 +914,4 @@ fn the_manager_stays_busy_while_an_update_installs() {
     assert!(update.check(false, false));
     assert!(update.install_available());
     assert_eq!(installed.lock().unwrap().len(), 2);
-}
-
-#[test]
-fn a_gate_keeps_an_automatic_install_for_the_user() {
-    for target in [UpdateTarget::MacArm64, UpdateTarget::MacX86_64] {
-        let client = FakeReleaseClient::new(checked_release("1.0.0", target, b"zip"));
-        let (request, installed) = recording_installer();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = seen.clone();
-        let gate: AutomaticInstallGate = Arc::new(move |release: &UpdateRelease| {
-            sink.lock().unwrap().push(release.version.to_string());
-            Some(format!("Для установки версии {} нужен пароль администратора", release.version))
-        });
-        let update = manager("0.4.0", client.clone(), target).with_install_request(request.clone()).with_automatic_install_gate(gate);
-        assert!(update.check(true, true));
-        let snapshot = update.snapshot();
-        assert_eq!(snapshot.phase, UpdatePhase::Available);
-        assert_eq!(snapshot.message, "Для установки версии 1.0.0 нужен пароль администратора");
-        assert_eq!(snapshot.available_version, "1.0.0");
-        assert_eq!(client.downloads.load(Ordering::SeqCst), 0);
-        assert!(installed.lock().unwrap().is_empty());
-        // Asked only by an automatic install: the user's own check and install go by it.
-        assert!(update.check(false, true));
-        assert!(update.install_available());
-        assert_eq!(installed.lock().unwrap().len(), 1);
-        assert_eq!(*seen.lock().unwrap(), ["1.0.0"]);
-
-        let open: AutomaticInstallGate = Arc::new(|_| None);
-        let free = manager("0.4.0", client, target).with_install_request(request).with_automatic_install_gate(open);
-        assert!(free.check(true, true));
-        assert_eq!(free.snapshot().phase, UpdatePhase::Installing);
-    }
-}
-
-#[test]
-fn checks_of_a_build_that_installs_itself_ask_the_install_setting_each_time() {
-    let controller = Arc::new(CountingController::default());
-    let installs = Arc::new(AtomicUsize::new(0));
-    let asked = installs.clone();
-    let checks = UpdateChecks::installing_with(
-        controller.clone(),
-        || true,
-        move || asked.fetch_add(1, Ordering::SeqCst).is_multiple_of(2),
-        Duration::from_millis(1),
-        Duration::from_millis(20),
-    )
-    .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    checks.stop();
-    let calls = controller.checks.lock().unwrap().clone();
-    assert!(calls.len() >= 2, "{calls:?}");
-    assert_eq!(calls[0], (true, true));
-    assert_eq!(calls[1], (true, false));
-    assert!(UpdateChecks::installing(controller.clone(), || false, || true).is_none());
-    let default = UpdateChecks::installing(controller, || true, || true).unwrap();
-    default.stop();
 }

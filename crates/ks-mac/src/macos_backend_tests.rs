@@ -263,24 +263,25 @@ const EVENT_FLAG_DEVICE_RIGHT_SHIFT_BIT: u64 = crate::constants::EVENT_FLAG_DEVI
 
 #[test]
 fn the_layouts_are_chosen_by_what_a_key_types() {
-    let translate = |_: u32, _: u32, source: &str| match source {
-        "us" | "british" => "q".to_owned(),
-        "ru-win" => "й".to_owned(),
+    let translate = |keycode: u32, _: u32, source: &str| match (source, keycode) {
+        ("us" | "british", MAC_SCRIPT_PROBE_KEYCODE) => "q".to_owned(),
+        ("ua-pc", MAC_SCRIPT_PROBE_KEYCODE) => "й".to_owned(),
+        ("ua-pc", 1) => "і".to_owned(),
+        ("ru-win", MAC_SCRIPT_PROBE_KEYCODE) => "й".to_owned(),
+        ("ru-win", 1) => "ы".to_owned(),
         _ => String::new(),
     };
-    let sources: Vec<String> = ["emoji", "british", "us", "ru-win", "british"].iter().map(|s| (*s).to_owned()).collect();
-    assert_eq!(select_source_pair(&sources, &translate), Ok(("british".to_owned(), "ru-win".to_owned())));
-    // A key that types something of neither alphabet chooses nothing, and a second English layout is no Russian one.
-    let others = |_: u32, _: u32, source: &str| match source {
-        "greek" => "\u{3b1}".to_owned(),
-        "digit" => "1".to_owned(),
-        "ru-other" => "ц".to_owned(),
-        other => translate(0, 0, other),
-    };
-    let mixed: Vec<String> = ["greek", "digit", "us", "british", "ru-win", "ru-other"].iter().map(|s| (*s).to_owned()).collect();
-    assert_eq!(select_source_pair(&mixed, &others), Ok(("us".to_owned(), "ru-win".to_owned())));
-    let no_russian: Vec<String> = vec!["us".to_owned()];
-    assert!(select_source_pair(&no_russian, &translate).is_err());
+    let sources: Vec<String> = ["emoji", "british", "us", "ua-pc", "ru-win", "british"].iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(
+        select_sources(&sources, &translate),
+        Ok(vec![
+            ("us".to_owned(), "british".to_owned()),
+            ("ua".to_owned(), "ua-pc".to_owned()),
+            ("ru".to_owned(), "ru-win".to_owned()),
+        ])
+    );
+    let no_second: Vec<String> = vec!["us".to_owned()];
+    assert!(select_sources(&no_second, &translate).is_err());
 }
 
 #[test]

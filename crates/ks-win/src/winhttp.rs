@@ -190,8 +190,8 @@ mod tests {
     #[test]
     fn https_addresses_are_split_for_winhttp() {
         assert_eq!(
-            split_https_url("https://api.github.com/repos/olegius88/keyswitch/releases/latest"),
-            Some(("api.github.com", 443, "/repos/olegius88/keyswitch/releases/latest"))
+            split_https_url("https://api.github.com/repos/AndriyBalakalchuk/keyswitch-ua/releases/latest"),
+            Some(("api.github.com", 443, "/repos/AndriyBalakalchuk/keyswitch-ua/releases/latest"))
         );
         assert_eq!(split_https_url("https://example.test:8443/a?b=1#c"), Some(("example.test", 8443, "/a?b=1")));
         assert_eq!(split_https_url("https://example.test"), Some(("example.test", 443, "/")));
