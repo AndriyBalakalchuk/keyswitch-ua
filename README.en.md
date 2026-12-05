@@ -5,158 +5,169 @@
 [![GitHub release](https://img.shields.io/github/v/release/AndriyBalakalchuk/keyswitch-ua)](https://github.com/AndriyBalakalchuk/keyswitch-ua/releases/latest)
 [![License: GPL v3+](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**KeySwitch UA** is a lightweight, fast, privacy-first cross-platform utility for **macOS**, **Windows**, and **Linux (X11 & Wayland)** that converts the **last typed word** or **currently selected text** cyclically across your installed **EN / UA / RU** keyboard layouts using a single shortcut (**Double Shift** by default).
+Typed `ghbdsn` instead of `привіт`? Tap **Shift** twice and the word is retyped in the right layout.
+
+**KeySwitch UA** is a small, free app for **macOS**, **Windows** and **Linux (X11 and Wayland)**. It switches the **last typed word** or the **selected text** between the **EN / UA / RU** keyboard layouts installed on your system. It runs entirely on your computer, sends nothing over the network, and never switches anything on its own without your command.
 
 ---
 
 ## Features
 
-- **Convert last typed word:** typed a word in the wrong layout (`ghbdsn` → `привіт`)? Tap **Shift twice** and the word is re-typed in the next installed layout (`EN → UA → RU → EN`).
-- **Convert selected text:** select any text and press the **same shortcut** to convert all selected characters cyclically across installed layouts, automatically skipping no-op steps (e.g. words identical in Ukrainian and Russian).
-- **Single Shift left untouched:** standard OS layout switching is never intercepted.
-- **Configurable trigger shortcut:** choose in Settings between:
-  - Double `Shift` (default)
-  - Double Left `Shift`
-  - Double Right `Shift`
-  - Double `Ctrl`
-  - Custom shortcut (e.g. `Ctrl+Alt+K` or `Pause`)
-- **Application exclusions (blacklist):** pick installed apps or add process/app names manually so KeySwitch UA never interferes inside excluded apps.
-- **Tray-first minimal UX:** starts hidden in the system tray by default; clicking the tray icon opens a compact single-window Settings UI. No sounds, no notifications, no floating caret hints, and no intrusive auto-switching.
-- **Bilingual UI:** **Ukrainian** (default) and **English**.
-- **Autostart toggle:** enable or disable launch at login directly in Settings.
-
----
-
-## Privacy & Security
-
-- **100% local processing:** no keystrokes, typed words, or clipboard contents are ever transmitted over the network or written to disk (zero word-history files).
-- **Zero background network traffic:** the app makes no background HTTP requests.
-- **Password field protection:** password inputs are automatically skipped via OS accessibility APIs (macOS Accessibility, Windows UI Automation, Linux AT-SPI / GNOME Wayland).
-- **Manual SHA-256 verified updates:** GitHub Releases (`AndriyBalakalchuk/keyswitch-ua`) are checked only when you explicitly click **Check for updates**, and packages are downloaded and verified against `SHA256SUMS` only when you click **Install update**.
+- **Last word.** Tap Shift twice and the word you just typed is retyped in the next layout: `EN → UA → RU → EN`. Tap again to keep cycling.
+- **Selected text.** Select some text and press the same shortcut. The whole selection is converted, skipping layouts where the text would look the same (for example, words spelled identically in UA and RU).
+- **A single Shift works as usual.** Single presses and the system's own layout switching are left alone.
+- **Your own shortcut.** Choose double `Shift` (default), double left or right `Shift`, double `Ctrl`, or a custom combination (for example `Ctrl+Alt+K` or `Pause`).
+- **App exclusions.** List apps where KeySwitch UA should stay out of the way: pick them from your installed apps or type a name.
+- **Nothing extra.** It lives in the system tray (the menu bar on macOS). No sounds, notifications, hints next to the cursor, or automatic switching.
+- **Interface in Ukrainian and English.**
+- **Launch at login** with a single switch in Settings.
 
 ---
 
 ## Installation
 
-Prebuilt packages are published on [GitHub Releases](https://github.com/AndriyBalakalchuk/keyswitch-ua/releases/latest):
+Download the file for your system from the [latest release](https://github.com/AndriyBalakalchuk/keyswitch-ua/releases/latest):
 
-| Platform | Asset | Notes |
+| System | File | How to install |
 |---|---|---|
-| **macOS** (Apple Silicon / Intel, macOS 13+) | `KeySwitch-<ver>-macos-arm64.zip` / `x86_64.zip` | Extract `KeySwitch.app` to `/Applications` and allow it in *System Settings → Privacy & Security* under both **Accessibility** and **Input Monitoring**. |
-| **Windows** (10/11 x64, ARM64) | `KeySwitch-Setup-<ver>-<arch>.exe` or `KeySwitch-<ver>-windows-<arch>.zip` | Run the installer or unpack the portable archive. |
-| **Linux** (Ubuntu 24.04+ / Debian, X11 & Wayland) | `keyswitch_<ver>_amd64.deb` | Install with `sudo apt install ./keyswitch_<ver>_amd64.deb`. |
+| **macOS 13+** (Apple Silicon) | `KeySwitch-<version>-macos-arm64.zip` | Unzip and move `KeySwitch.app` to Applications (`/Applications`). |
+| **macOS 13+** (Intel) | `KeySwitch-<version>-macos-x86_64.zip` | Same. |
+| **Windows 10/11** (x64 or ARM64) | `KeySwitch-Setup-<version>-<arch>.exe` | Run the installer. A portable archive `KeySwitch-<version>-windows-<arch>.zip` is also available. |
+| **Linux** (Ubuntu 24.04+ / Debian) | `keyswitch_<version>_amd64.deb` | `sudo apt install ./keyswitch_<version>_amd64.deb` |
+
+Not sure which Mac you have? Open  → About This Mac: if it says Chip Apple M1/M2/M3…, get `arm64`; if it says Processor Intel, get `x86_64`.
 
 ### First launch on macOS
 
-Builds are signed with the project's own certificate, not an Apple Developer ID, so macOS asks for confirmation on the first launch: open `KeySwitch.app` with **Open** from its context menu (or *System Settings → Privacy & Security → Open Anyway*). Then grant **Accessibility** and **Input Monitoring**: without the second, macOS withholds key presses from the app and double Shift has nothing to convert. Updates are signed with the same certificate, so the permissions survive updates.
+1. The app is signed with the project's own certificate rather than an Apple Developer ID, so macOS will first warn about an unidentified developer. Open `KeySwitch.app` from the context menu (right-click → **Open**), or click **Open Anyway** in *System Settings → Privacy & Security*.
+2. Grant two permissions in *System Settings → Privacy & Security*:
+   - **Accessibility**, so the app can retype text and recognize password fields;
+   - **Input Monitoring**, so the app can hear key presses. Without it, double Shift does nothing.
 
-### Linux Wayland Notes
+Updates are signed with the same certificate, so you won't need to grant the permissions again after updating.
 
-- On **X11**, switching works immediately out of the box.
-- On **Wayland** (GNOME, KDE Plasma, sway), grant `uinput`/`evdev` input access with:
+### Linux: X11 and Wayland
+
+- On **X11** the app works right after installation.
+- On **Wayland** (GNOME, KDE Plasma, sway) the system doesn't let apps hear the keyboard without a separate permission. Turn it on once with:
   ```bash
   keyswitch --enable-wayland-input
   ```
-  (revoke with `keyswitch --disable-wayland-input`). The `.deb` package also ships the GNOME Shell bridge extension `keyswitch@io.github.andriybalakalchuk.KeySwitchUA`.
+  To turn it off: `keyswitch --disable-wayland-input`. For GNOME Shell the package also installs the `keyswitch@io.github.andriybalakalchuk.KeySwitchUA` extension, which tells the app the current layout and the active window.
 
 ---
 
-## Configuration & Files
+## How to use it
 
-| Platform | Settings (`config.json`) | Diagnostic log (never logs user text) |
+1. Start KeySwitch UA. Its icon appears in the tray (or the macOS menu bar).
+2. Type as usual. If a word comes out in the wrong layout, tap **Shift** twice right away.
+3. To fix a longer piece of text, select it and press the same shortcut. Each further press moves the selection to the next layout.
+4. Click the icon to open Settings: shortcut, exclusions, interface language, launch at login, updates.
+
+### Where it won't work
+
+- **Password fields** are skipped on purpose.
+- **Excluded apps** that you added in Settings.
+- **Selected text in terminals** (Terminal, iTerm2, Windows Terminal and others): the paste would land on the command line instead of over the selection.
+- **Selections longer than 1000 characters or spanning several lines** are left unchanged.
+
+Some apps (browsers, Electron apps such as Slack, Telegram and VS Code) don't tell the system which text is selected. In those, KeySwitch UA briefly copies the selection through the clipboard, converts it, pastes the result, and puts back whatever was on the clipboard before.
+
+---
+
+## Privacy
+
+- **Everything happens on your computer.** Key presses, words and clipboard contents are never sent over the network or written to disk. There is no history of what you typed.
+- **No background network requests.** The app goes online only when you press the update button yourself.
+- **Password fields are skipped**, based on the system accessibility services (macOS Accessibility, Windows UI Automation, Linux AT-SPI).
+- **The diagnostic log** holds only technical events, never typed words or clipboard contents.
+
+## Updates
+
+The app doesn't update itself. In Settings, press **Check for updates** and it will look at [GitHub Releases](https://github.com/AndriyBalakalchuk/keyswitch-ua/releases). If there is a new version, **Install update** downloads it, checks it against `SHA256SUMS`, and installs it. New versions come out often, with every fix.
+
+---
+
+## Something not working?
+
+Open an [issue](https://github.com/AndriyBalakalchuk/keyswitch-ua/issues) and include:
+
+- your system and its version (on Linux, also X11 or Wayland);
+- the app where switching didn't work (for example, "Google Chrome, search box");
+- what you did and what happened.
+
+The diagnostic output and the diagnostic log help a lot (neither contains your words):
+
+| System | Diagnostics | Log |
 |---|---|---|
-| **macOS** | `~/Library/Application Support/KeySwitchUA/config.json` | `~/Library/Application Support/KeySwitchUA/keyswitch-ua.log` |
-| **Windows** | `%APPDATA%\KeySwitchUA\config.json` | `%APPDATA%\KeySwitchUA\keyswitch-ua.log` |
-| **Linux** | `~/.config/keyswitch-ua/config.json` | `~/.local/share/keyswitch-ua/keyswitch-ua.log` |
+| **macOS** | `/Applications/KeySwitch.app/Contents/MacOS/KeySwitch --diagnose` | `~/Library/Application Support/KeySwitchUA/keyswitch-ua.log` |
+| **Windows** | `"%LOCALAPPDATA%\Programs\KeySwitchUA\KeySwitch.exe" --diagnose > diagnose.txt` (the result goes to `diagnose.txt`) | `%APPDATA%\KeySwitchUA\keyswitch-ua.log` |
+| **Linux** | `keyswitch --diagnose` | `~/.local/share/keyswitch-ua/keyswitch-ua.log` |
 
-CLI flags:
+### Settings file and command-line options
 
-- `--hidden` — start minimized to the system tray;
-- `--diagnose` — print a JSON diagnostic report (session type, active layouts, permissions);
-- `--version` — print the application version.
+Settings are stored in `config.json`:
+
+- **macOS:** `~/Library/Application Support/KeySwitchUA/config.json`
+- **Windows:** `%APPDATA%\KeySwitchUA\config.json`
+- **Linux:** `~/.config/keyswitch-ua/config.json`
+
+Command-line options:
+
+- `--hidden` — start minimized to the tray;
+- `--diagnose` — print diagnostics: session, detected layouts, granted permissions;
+- `--version` — print the version.
 
 ---
 
-## Building from Source
+## For developers
 
-Requires the [Rust toolchain](https://rustup.rs) (Rust 2024 edition).
-
-### macOS
+The app is written in Rust. Building it needs the [Rust toolchain](https://rustup.rs) (edition 2024).
 
 ```bash
+# macOS: the binary, or a ready .app and .zip
 cargo build --release -p ks-mac
-# or build .app bundle + .zip archive:
 ./packaging/build-rust-macos.sh dist
+
+# Linux: needs build-essential, libgtk-4-dev, libadwaita-1-dev
+./run.sh                               # build and run
+./packaging/build-rust-deb.sh dist     # build the .deb
 ```
 
-### Windows
-
 ```powershell
+# Windows: the binary, or the installer (needs Inno Setup 6) and a portable zip
 cargo build --release -p ks-win
-# or build Inno Setup 6 installer + portable zip:
 .\packaging\build-rust.ps1 -OutputDirectory dist
 ```
 
-### Linux
-
-Install GTK4 / Libadwaita development libraries (`build-essential`, `libgtk-4-dev`, `libadwaita-1-dev`):
-
-```bash
-./run.sh
-# or build the Debian package:
-./packaging/build-rust-deb.sh dist
-```
-
-### Tests & Linting
+Tests and lints:
 
 ```bash
 cargo clippy -p ks-cast -p ks-backend -p ks-text -p ks-config -p ks-engine -p ks-updates -p ks-ui --all-targets
 cargo test -p ks-cast -p ks-backend -p ks-text -p ks-config -p ks-engine -p ks-updates -p ks-ui
 ```
 
----
+The platform crates (`ks-mac`, `ks-win`, `ks-linux`) are tested on their own systems.
 
-## Releases & CI
+### Repository layout
 
-Every push to `main` is a new version for every platform. The [`ci.yml`](.github/workflows/ci.yml) workflow numbers the build `MAJOR.MINOR.<run number>` (`MAJOR.MINOR` from `Cargo.toml`, plus the repository variable `BUILD_OFFSET`, 0 by default), builds macOS (arm64 & x86_64), Windows (x64 & arm64) and Linux (.deb), and publishes release `v<version>` with `SHA256SUMS`, where the built-in update check finds it. Pull requests are built and tested only.
+| Crate | What it does |
+|---|---|
+| `ks-text` | The `us` / `ua` / `ru` layouts and character conversion tables |
+| `ks-engine` | The engine: shortcuts, last word, exclusions |
+| `ks-config` | Settings, layout indicator, selected-text conversion |
+| `ks-backend` | The shared interface of the platform input backends |
+| `ks-updates` | GitHub release checks and SHA-256 verification |
+| `ks-ui` | Interface translations (`uk` / `en`) and the tray icon state |
+| `ks-mac` | macOS: `CGEventTap`, Accessibility, AppKit |
+| `ks-win` | Windows: `WH_KEYBOARD_LL`, UI Automation, Win32 |
+| `ks-linux` | Linux: X11 / Wayland, AT-SPI, StatusNotifierItem, GTK4 / Libadwaita |
 
-### macOS signing (keeps permissions across updates)
-
-macOS ties the Accessibility permission to the app's signature. To give every version the same one, create a certificate once and add it to the repository secrets:
-
-```bash
-./packaging/macos-signing-certificate.sh          # writes ~/KeySwitchUA-signing
-gh secret set MACOS_CERTIFICATE_P12 -R AndriyBalakalchuk/keyswitch-ua < ~/KeySwitchUA-signing/KeySwitchUA-signing.p12.base64
-gh secret set MACOS_CERTIFICATE_PASSWORD -R AndriyBalakalchuk/keyswitch-ua < ~/KeySwitchUA-signing/password.txt
-```
-
-Keep the `.p12` and its password safe and never commit them: a new certificate means one more permission prompt on every Mac. Without the secrets, builds are signed ad hoc with a requirement on the bundle identifier `io.github.andriybalakalchuk.KeySwitchUA` only. A Developer ID `.p12` goes into the same secrets; with the `MACOS_NOTARY_*` secrets the builds are notarized too.
-
-### Icons
-
-The app icon is [`resources/keyswitch.svg`](resources/keyswitch.svg), the macOS menu bar icon [`resources/keyswitch-tray.svg`](resources/keyswitch-tray.svg). After changing an SVG, regenerate the `.icns`, `.ico` and tray PNG (on macOS):
-
-```bash
-./packaging/icons/make-icons.sh
-```
-
----
-
-## Workspace Layout
-
-- `crates/ks-text` — `us` / `ua` / `ru` keyboard layouts and character mapping tables;
-- `crates/ks-backend` — cross-platform input backend traits and types;
-- `crates/ks-config` — typed settings (`config.json`), tray layout indicator, cyclic selection conversion;
-- `crates/ks-engine` — lightweight manual conversion engine (Double Shift / custom hotkeys, last-word buffer, app exclusions);
-- `crates/ks-updates` — manual GitHub Releases checker with SHA-256 package verification;
-- `crates/ks-ui` — UI localization (`uk` / `en`) and tray state model;
-- `crates/ks-mac` — macOS app (`CGEventTap`, Accessibility, AppKit);
-- `crates/ks-win` — Windows app (`WH_KEYBOARD_LL`, UI Automation, Win32);
-- `crates/ks-linux` — Linux app (X11 / Wayland, AT-SPI, StatusNotifierItem, GTK4 / Libadwaita).
+Pull requests are welcome. Every PR is built and tested automatically on all three systems.
 
 ---
 
 ## License
 
-Licensed under the **GNU GPL v3.0 or later** ([LICENSE](LICENSE)).  
-Forked from KeySwitch and streamlined for Ukrainian support, simplicity, and strict privacy.
+[GNU GPL v3.0 or later](LICENSE).
+KeySwitch UA is a fork of KeySwitch, simplified and adapted for Ukrainian and for maximum privacy.
