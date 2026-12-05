@@ -12,7 +12,7 @@ use ks_backend::constants::{ALT_MASK, CONTROL_MASK, LOCK_MASK, SHIFT_MASK};
 use ks_backend::{BackendError, ScreenAnchor};
 use objc2::msg_send;
 
-use crate::constants::{DISPATCH_TIME_NOW, CF_STRING_ENCODING_UTF8, CF_STRING_MAX_BYTES, CF_NUMBER_SINT32_TYPE, UC_MODIFIER_SHIFT, UC_MODIFIER_ALPHA_LOCK, UC_MODIFIER_OPTION, UC_MODIFIER_CONTROL, WINDOW_LIST_ON_SCREEN_ONLY, WINDOW_LIST_EXCLUDE_DESKTOP, NULL_WINDOW_ID, NORMAL_WINDOW_LAYER, EVENT_TAP_DISABLED_BY_TIMEOUT, EVENT_TAP_DISABLED_BY_USER_INPUT, EVENT_LEFT_MOUSE_DOWN, EVENT_RIGHT_MOUSE_DOWN, EVENT_OTHER_MOUSE_DOWN, EVENT_SCROLL_WHEEL, EVENT_SOURCE_USER_DATA_FIELD, KEYBOARD_EVENT_KEYCODE_FIELD, EVENT_FLAGS_CHANGED, EVENT_KEY_DOWN, EVENT_MARK_INJECTED, EVENT_MARK_REPLAYED, MACOS_MAIN_THREAD_WAIT_SECONDS, MACOS_TAP_MAIN_THREAD_WAIT_SECONDS, MACOS_LAYOUT_SWITCH_WAIT_SECONDS, UC_KEY_TRANSLATE_BUFFER_CHARACTERS, UC_KEY_ACTION_DISPLAY, UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK, EVENT_FLAG_SHIFT, EVENT_FLAG_DEVICE_LEFT_SHIFT, EVENT_FLAG_COMMAND, EVENT_FLAG_DEVICE_LEFT_COMMAND, SESSION_EVENT_TAP, EVENT_FLAG_ALPHA_SHIFT, EVENT_KEY_UP, HEAD_INSERT_EVENT_TAP, EVENT_TAP_OPTION_DEFAULT, EVENT_TAP_RUN_LOOP_SLICE_SECONDS, SELECTION_CLIPBOARD_TIMEOUT_SECONDS, AX_SUCCESS, AX_VALUE_TYPE_CF_RANGE};
+use crate::constants::{DISPATCH_TIME_NOW, CF_STRING_ENCODING_UTF8, CF_STRING_MAX_BYTES, CF_NUMBER_SINT32_TYPE, UC_MODIFIER_SHIFT, UC_MODIFIER_ALPHA_LOCK, UC_MODIFIER_OPTION, UC_MODIFIER_CONTROL, WINDOW_LIST_ON_SCREEN_ONLY, WINDOW_LIST_EXCLUDE_DESKTOP, NULL_WINDOW_ID, NORMAL_WINDOW_LAYER, EVENT_TAP_DISABLED_BY_TIMEOUT, EVENT_TAP_DISABLED_BY_USER_INPUT, EVENT_LEFT_MOUSE_DOWN, EVENT_RIGHT_MOUSE_DOWN, EVENT_OTHER_MOUSE_DOWN, EVENT_SCROLL_WHEEL, EVENT_SOURCE_USER_DATA_FIELD, KEYBOARD_EVENT_KEYCODE_FIELD, EVENT_FLAGS_CHANGED, EVENT_KEY_DOWN, EVENT_MARK_INJECTED, EVENT_MARK_REPLAYED, MACOS_MAIN_THREAD_WAIT_SECONDS, MACOS_TAP_MAIN_THREAD_WAIT_SECONDS, MACOS_LAYOUT_SWITCH_WAIT_SECONDS, UC_KEY_TRANSLATE_BUFFER_CHARACTERS, UC_KEY_ACTION_DISPLAY, UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK, EVENT_FLAG_SHIFT, EVENT_FLAG_DEVICE_LEFT_SHIFT, EVENT_FLAG_COMMAND, EVENT_FLAG_DEVICE_LEFT_COMMAND, SESSION_EVENT_TAP, EVENT_FLAG_ALPHA_SHIFT, EVENT_KEY_UP, HEAD_INSERT_EVENT_TAP, EVENT_TAP_OPTION_DEFAULT, EVENT_TAP_RUN_LOOP_SLICE_SECONDS, SELECTION_CLIPBOARD_TIMEOUT_SECONDS, PASTEBOARD_TEXT_TYPE, PASTEBOARD_TRANSIENT_TYPES, AX_SUCCESS, AX_VALUE_TYPE_CF_RANGE};
 use crate::macos_backend::{MacAPI, MacBackendError, MacPasteboardAPI, NativeInput, NativeKeyEvent, PasteboardContents, TapListener, TapReady, modifier_pressed};
 use crate::macos_context::{AccessibilityAPI, SelectionAccessibilityAPI};
 use crate::macos_main_thread::MainThreadRunner;
@@ -717,8 +717,25 @@ fn put_text_now(text_value: &str) -> Option<i64> {
         unsafe {
             let board = general_pasteboard();
             let _: i64 = msg_send![board, clearContents];
-            let written: bool = msg_send![board, setString: string(text_value), forType: string("public.utf8-plain-text")];
-            written.then(change_count)
+            let written: bool = msg_send![board, setString: string(text_value), forType: string(PASTEBOARD_TEXT_TYPE)];
+            if !written {
+                return None;
+            }
+            let empty: Id = msg_send![objc2::class!(NSData), data];
+            for kind in PASTEBOARD_TRANSIENT_TYPES {
+                let _: bool = msg_send![board, setData: empty, forType: string(kind)];
+            }
+            Some(change_count())
+        }
+    })
+}
+
+fn read_text_now() -> Option<String> {
+    objc2::rc::autoreleasepool(|_| {
+        // SAFETY: a message to the shared pasteboard; the string is copied before the pool drains.
+        unsafe {
+            let text: Id = msg_send![general_pasteboard(), stringForType: string(PASTEBOARD_TEXT_TYPE)];
+            (!text.is_null()).then(|| text_of(text))
         }
     })
 }
@@ -740,6 +757,10 @@ impl MacPasteboardAPI for NativeMacAPI {
     fn put_text(&self, text_value: &str) -> Option<i64> {
         let text_value = text_value.to_owned();
         MAIN_THREAD.call(move || put_text_now(&text_value), None, SELECTION_CLIPBOARD_TIMEOUT_SECONDS)
+    }
+
+    fn read_text(&self) -> Option<String> {
+        MAIN_THREAD.call(read_text_now, None, SELECTION_CLIPBOARD_TIMEOUT_SECONDS)
     }
 }
 

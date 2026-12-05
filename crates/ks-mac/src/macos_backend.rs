@@ -27,6 +27,7 @@ use ks_backend::{
     BackendError, BackendProbe, FocusInfo, InputBackend, Injection, KeyDisposition, KeyEvent, KeyFilter, KeyListener, RefusalReason,
     ScreenAnchor, SelectedText, SelectionError, SelectionRefused,
 };
+use ks_backend::selected_text::SOURCE_CLIPBOARD;
 use ks_config::selection_commands::caret_steps;
 use ks_text::pystr;
 
@@ -34,11 +35,11 @@ use crate::constants::{
     CLIPBOARD_SNAPSHOT_MAX_BYTES, CYRILLIC_CODEPOINT_RANGE, EVENT_SCROLL_WHEEL, EVENT_TAP_DISABLED_BY_TIMEOUT, EVENT_TAP_DISABLED_BY_USER_INPUT,
     KEYBOARD_LISTENER_START_TIMEOUT_SECONDS, KEYBOARD_LISTENER_STOP_TIMEOUT_SECONDS, LAYOUT_SWITCH_POLL_SECONDS,
     LAYOUT_SWITCH_TIMEOUT_SECONDS, MAC_ALT_KEYS, MAC_CONTROL_KEYS, MAC_DEVICE_FLAGS_MASK, MAC_MODIFIER_DEVICE_FLAGS,
-    MAC_MODIFIER_SHARED_FLAGS, MAC_SCRIPT_PROBE_KEYCODE, MAC_SHIFT_KEYS, MAC_SUPER_KEYS, MAC_VK_ANSI_V, MAC_VK_BACKSPACE,
+    MAC_MODIFIER_SHARED_FLAGS, MAC_SCRIPT_PROBE_KEYCODE, MAC_SHIFT_KEYS, MAC_SUPER_KEYS, MAC_TERMINAL_APPLICATIONS, MAC_VK_ANSI_C, MAC_VK_ANSI_V, MAC_VK_BACKSPACE,
     MAC_VK_CAPS_LOCK, MAC_VK_COMMAND, MAC_VK_CONTROL, MAC_VK_DOWN_ARROW, MAC_VK_END, MAC_VK_ESCAPE, MAC_VK_FORWARD_DELETE,
     MAC_VK_FUNCTION, MAC_VK_HELP, MAC_VK_HOME, MAC_VK_KEYPAD_ENTER, MAC_VK_LEFT_ARROW, MAC_VK_OPTION, MAC_VK_PAGE_DOWN,
     MAC_VK_PAGE_UP, MAC_VK_RETURN, MAC_VK_RIGHT_ARROW, MAC_VK_RIGHT_COMMAND, MAC_VK_RIGHT_CONTROL, MAC_VK_RIGHT_OPTION,
-    MAC_VK_RIGHT_SHIFT, MAC_VK_SHIFT, MAC_VK_SPACE, MAC_VK_TAB, MAC_VK_UP_ARROW, MACOS_PASTE_RESTORE_DELAY_SECONDS,
+    MAC_VK_RIGHT_SHIFT, MAC_VK_SHIFT, MAC_VK_SPACE, MAC_VK_TAB, MAC_VK_UP_ARROW, MACOS_PASTE_RESTORE_DELAY_SECONDS, SELECTION_COPY_POLL_SECONDS, SELECTION_COPY_TIMEOUT_SECONDS,
 };
 use crate::constants::{
     HEXADECIMAL, MAC_VK_F1, MAC_VK_F2, MAC_VK_F3, MAC_VK_F4, MAC_VK_F5, MAC_VK_F6, MAC_VK_F7, MAC_VK_F8, MAC_VK_F9, MAC_VK_F10,
@@ -54,6 +55,22 @@ fn failed(message: impl Into<String>) -> MacBackendError {
 
 fn refused(reason: RefusalReason) -> SelectionError {
     SelectionRefused::new(reason).into()
+}
+
+/// Command held over one key: the Cmd+C and Cmd+V of the selection hotkeys.
+fn command_chord(keycode: u32) -> [NativeInput; 4] {
+    [
+        NativeInput::new(true, MAC_VK_COMMAND),
+        NativeInput { command: true, ..NativeInput::new(true, keycode) },
+        NativeInput { command: true, ..NativeInput::new(false, keycode) },
+        NativeInput::new(false, MAC_VK_COMMAND),
+    ]
+}
+
+/// Whether the program in front is a terminal (`MAC_TERMINAL_APPLICATIONS`).
+fn is_terminal(application: &str) -> bool {
+    let name = application.trim().to_lowercase();
+    MAC_TERMINAL_APPLICATIONS.contains(&name.as_str())
 }
 
 /// The engine speaks X11 key names on every platform; the Windows backend translates into the same vocabulary.
@@ -168,6 +185,8 @@ pub trait MacPasteboardAPI {
     fn write_pasteboard(&self, contents: &PasteboardContents) -> bool;
     /// Put `text` on the pasteboard as its only content; its change count then, or None if it did not take it.
     fn put_text(&self, text: &str) -> Option<i64>;
+    /// The plain text on the pasteboard, or None where it holds none.
+    fn read_text(&self) -> Option<String>;
 }
 
 /// Answers on the tap's thread whether the window must not get the key.
@@ -609,8 +628,8 @@ impl InputBackend for MacBackend {
         true
     }
 
-    fn read_selection(&self, _application: &str, _window: i64) -> Result<SelectedText, SelectionError> {
-        self.inner.selection().read()
+    fn read_selection(&self, application: &str, _window: i64) -> Result<SelectedText, SelectionError> {
+        self.inner.read_selection(application)
     }
 
     fn replace_selection(&self, selected: &SelectedText, replacement: &str, final_group: Option<i32>) -> Result<bool, SelectionError> {
@@ -1117,6 +1136,80 @@ impl Inner {
         lock(&self.selection_access).get_or_insert_with(|| Arc::from((self.selection_access_factory)())).clone()
     }
 
+    /// The selected text: through the accessibility tree where the field tells it, through Cmd+C where it does not.
+    ///
+    /// Web pages and Electron programs (Chrome, Slack, Telegram, VS Code) often name no text field or give no selected text
+    /// to the accessibility tree, while every one of them copies a selection with Cmd+C. A field the tree reads as secure
+    /// is left alone, and so is one whose selection could not be read for any other reason it names.
+    fn read_selection(&self, application: &str) -> Result<SelectedText, SelectionError> {
+        let read = self.selection().read();
+        let untold = matches!(&read, Err(SelectionError::Refused(refusal))
+            if matches!(refusal.reason, RefusalReason::Unsupported | RefusalReason::NoSelection));
+        if !untold {
+            return read;
+        }
+        let copied = self.copied_selection(application);
+        // No pasteboard to copy through: the tree's own answer says more.
+        if matches!(&copied, Err(SelectionError::Refused(copy)) if copy.reason == RefusalReason::Unsupported) {
+            return read;
+        }
+        copied
+    }
+
+    /// Copy the selection with Cmd+C and give the pasteboard back what it held.
+    ///
+    /// The copy is waited for by the pasteboard's change count: no change in `SELECTION_COPY_TIMEOUT_SECONDS` means nothing
+    /// was selected, and the pasteboard is then untouched. Copying keeps the selection where it is, so that the paste of the
+    /// result goes over it, and nothing is lost if a later step fails, as a cut would lose it. A pasteboard that cannot be
+    /// put back as it was is not borrowed at all; one that could not be put back after the copy is an error the status line
+    /// reports, since the user's data is no longer on it.
+    fn copied_selection(&self, application: &str) -> Result<SelectedText, SelectionError> {
+        if is_terminal(application) {
+            return Err(refused(RefusalReason::Terminal));
+        }
+        let Some(board) = self.api.pasteboard() else {
+            return Err(refused(RefusalReason::Unsupported));
+        };
+        let _inject_inner = lock(&self.inject_lock);
+        if self.pointer_or_focus_moved() {
+            return Err(refused(RefusalReason::FocusChanged));
+        }
+        let before = board.pasteboard_change_count();
+        if before < 0 {
+            return Err(refused(RefusalReason::ClipboardBusy));
+        }
+        let saved = board.read_pasteboard(CLIPBOARD_SNAPSHOT_MAX_BYTES);
+        if !saved.complete {
+            return Err(refused(RefusalReason::ClipboardUnrestorable));
+        }
+        self.post_exact(&command_chord(MAC_VK_ANSI_C))?;
+        let deadline = self.clock.monotonic() + SELECTION_COPY_TIMEOUT_SECONDS;
+        let mut text = None;
+        // A program clears the pasteboard before it writes the copy, so a changed count may come before the text.
+        loop {
+            if board.pasteboard_change_count() != before {
+                text = board.read_text();
+                if text.is_some() {
+                    break;
+                }
+            }
+            if self.clock.monotonic() >= deadline {
+                break;
+            }
+            self.clock.sleep(SELECTION_COPY_POLL_SECONDS);
+        }
+        if board.pasteboard_change_count() == before {
+            return Err(refused(RefusalReason::NoSelection));
+        }
+        if !board.write_pasteboard(&saved) {
+            return Err(failed("Буфер обмена не удалось вернуть: в нём осталось скопированное выделение").into());
+        }
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
+            return Err(refused(RefusalReason::NoSelection));
+        };
+        Ok(SelectedText { text, source: SOURCE_CLIPBOARD.to_owned() })
+    }
+
     /// Write `replacement` over the selection through the accessibility tree, then select it back.
     ///
     /// A field that keeps the replacement selected needs nothing more; one that leaves the caret right after it gets
@@ -1128,10 +1221,18 @@ impl Inner {
             return Err(refused(RefusalReason::FocusChanged));
         }
         let access = self.selection();
-        let where_ = match access.replace(&selected.text, replacement) {
-            Ok(after) => after,
-            Err(SelectionError::Refused(refusal)) if refusal.reason == RefusalReason::NotSettable => self.pasted(&*access, &selected.text, replacement)?,
-            Err(error) => return Err(error),
+        let where_ = if selected.source == SOURCE_CLIPBOARD {
+            // Copied because the tree does not tell this field's selection: the paste goes over it, and leaves the caret
+            // after the result as Cmd+V does.
+            self.pasted(None, replacement)?
+        } else {
+            match access.replace(&selected.text, replacement) {
+                Ok(after) => after,
+                Err(SelectionError::Refused(refusal)) if refusal.reason == RefusalReason::NotSettable => {
+                    self.pasted(Some((&*access, selected.text.as_str())), replacement)?
+                }
+                Err(error) => return Err(error),
+            }
         };
         let mut reselected = where_ == SelectionAfter::Kept;
         if where_ == SelectionAfter::CaretAfter
@@ -1158,7 +1259,10 @@ impl Inner {
     /// A pasteboard that cannot be put back as it was is not borrowed at all. The user's pasteboard is restored
     /// `MACOS_PASTE_RESTORE_DELAY_SECONDS` after the keys, and only while it still holds the replacement: anything copied
     /// meanwhile is the user's. One that could not be put back is an error the status line reports.
-    fn pasted(&self, access: &dyn SelectionAccess, selected: &str, replacement: &str) -> Result<SelectionAfter, SelectionError> {
+    ///
+    /// `field` is the accessibility side and the text it shows selected, where the tree read the selection; without it the
+    /// caret is taken to stand right after the result, as a paste leaves it.
+    fn pasted(&self, field: Option<(&dyn SelectionAccess, &str)>, replacement: &str) -> Result<SelectionAfter, SelectionError> {
         let Some(board) = self.api.pasteboard() else {
             return Err(refused(RefusalReason::NotSettable));
         };
@@ -1166,15 +1270,13 @@ impl Inner {
         if !saved.complete {
             return Err(refused(RefusalReason::ClipboardUnrestorable));
         }
-        let before = access.selected_range(selected)?;
+        let before = match field {
+            Some((access, selected)) => access.selected_range(selected)?,
+            None => None,
+        };
         let ours = board.put_text(replacement);
         let pasted = if ours.is_none() { Err(failed("macOS не положила текст в буфер обмена")) } else {
-            let outcome = self.post_exact(&[
-                NativeInput::new(true, MAC_VK_COMMAND),
-                NativeInput { command: true, ..NativeInput::new(true, MAC_VK_ANSI_V) },
-                NativeInput { command: true, ..NativeInput::new(false, MAC_VK_ANSI_V) },
-                NativeInput::new(false, MAC_VK_COMMAND),
-            ]);
+            let outcome = self.post_exact(&command_chord(MAC_VK_ANSI_V));
             if outcome.is_ok() {
                 self.clock.sleep(MACOS_PASTE_RESTORE_DELAY_SECONDS);
             }
@@ -1185,7 +1287,10 @@ impl Inner {
         if !restored {
             return Err(failed("Буфер обмена не удалось вернуть: в нём остался вставленный текст").into());
         }
-        Ok(selection_after(before, access.caret_range(), replacement))
+        Ok(match field {
+            Some((access, _)) => selection_after(before, access.caret_range(), replacement),
+            None => SelectionAfter::CaretAfter,
+        })
     }
 
     fn switch_group_confirmed(&self, group: i32) -> Result<(), MacBackendError> {

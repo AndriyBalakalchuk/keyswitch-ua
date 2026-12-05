@@ -20,6 +20,8 @@ struct Board {
     no_put: AtomicBool,
     no_write: AtomicBool,
     moved: AtomicBool,
+    /// The plain text on the pasteboard, as `read_text` gives it.
+    copied: Mutex<Option<String>>,
 }
 
 impl MacPasteboardAPI for Board {
@@ -40,6 +42,9 @@ impl MacPasteboardAPI for Board {
         *self.text.lock().unwrap() = text.to_owned();
         *self.changes.lock().unwrap() += 1;
         Some(*self.changes.lock().unwrap())
+    }
+    fn read_text(&self) -> Option<String> {
+        self.copied.lock().unwrap().clone()
     }
 }
 
@@ -704,10 +709,15 @@ fn the_permission_is_asked_for_and_its_pane_opened_while_it_is_missing() {
 struct FakeSelection {
     replace: Mutex<Option<Result<SelectionAfter, SelectionError>>>,
     caret: Option<(i64, i64)>,
+    /// What the tree refuses the read with; None reads `ghbdtn`.
+    read_refusal: Option<RefusalReason>,
 }
 
 impl SelectionAccess for FakeSelection {
     fn read(&self) -> Result<SelectedText, SelectionError> {
+        if let Some(reason) = self.read_refusal {
+            return Err(refused(reason));
+        }
         Ok(SelectedText { text: "ghbdtn".to_owned(), source: "ax".to_owned() })
     }
     fn selected_range(&self, _selected: &str) -> Result<Option<(i64, i64)>, SelectionError> {
@@ -725,10 +735,38 @@ fn selecting(api: &Arc<FakeMac>, replace: Result<SelectionAfter, SelectionError>
     let cell = Mutex::new(Some((replace, caret)));
     let factory: SelectionAccessFactory = Box::new(move || {
         let (replace, caret) = cell.lock().unwrap().take().unwrap();
-        Box::new(FakeSelection { replace: Mutex::new(Some(replace)), caret })
+        Box::new(FakeSelection { replace: Mutex::new(Some(replace)), caret, read_refusal: None })
     });
     let parts = BackendParts { clock: Arc::new(StepClock::default()), selection_access_factory: factory, ..BackendParts::default() };
     MacBackend::with_parts(api.clone(), parts)
+}
+
+/// A field whose tree refuses the read for `reason`, so that the selection is copied.
+fn copying(api: &Arc<FakeMac>, reason: RefusalReason) -> MacBackend {
+    let factory: SelectionAccessFactory = Box::new(move || {
+        Box::new(FakeSelection { replace: Mutex::new(Some(Err(refused(RefusalReason::NotSettable)))), caret: None, read_refusal: Some(reason) })
+    });
+    let parts = BackendParts { clock: Arc::new(StepClock::default()), selection_access_factory: factory, ..BackendParts::default() };
+    MacBackend::with_parts(api.clone(), parts)
+}
+
+/// The program answers the next post (the Cmd+C) by putting `text` on the pasteboard.
+fn copies(api: &Arc<FakeMac>, text: &str) {
+    let fake = api.clone();
+    let text = text.to_owned();
+    *api.after_post.lock().unwrap() = Some(Box::new(move || {
+        *fake.board.changes.lock().unwrap() += 1;
+        *fake.board.copied.lock().unwrap() = Some(text);
+    }));
+}
+
+fn chord(keycode: u32) -> Vec<NativeInput> {
+    vec![
+        NativeInput::new(true, MAC_VK_COMMAND),
+        NativeInput { command: true, ..NativeInput::new(true, keycode) },
+        NativeInput { command: true, ..NativeInput::new(false, keycode) },
+        NativeInput::new(false, MAC_VK_COMMAND),
+    ]
 }
 
 fn selected() -> SelectedText {
@@ -1080,4 +1118,71 @@ fn a_paste_says_what_kept_the_pasteboard_from_coming_back() {
     let api = FakeMac::new();
     api.board.no_write.store(true, Ordering::SeqCst);
     assert!(selecting(&api, refused_field(), Some((0, 0))).replace_selection(&selected(), "привет", None).is_err());
+}
+
+#[test]
+fn a_selection_the_tree_does_not_tell_is_copied_and_the_pasteboard_given_back() {
+    for reason in [RefusalReason::Unsupported, RefusalReason::NoSelection] {
+        let api = FakeMac::new();
+        let backend = copying(&api, reason);
+        copies(&api, "ghbdtn");
+        let selected = backend.read_selection("Google Chrome", 10).unwrap();
+        assert_eq!(selected, SelectedText { text: "ghbdtn".to_owned(), source: SOURCE_CLIPBOARD.to_owned() });
+        assert_eq!(api.posted(), chord(MAC_VK_ANSI_C));
+        assert_eq!(api.board.contents.lock().unwrap().as_ref().unwrap().items[0][0].1, b"mine".to_vec());
+    }
+}
+
+#[test]
+fn a_copy_that_changes_nothing_means_no_selection_and_leaves_the_pasteboard_alone() {
+    let api = FakeMac::new();
+    let backend = copying(&api, RefusalReason::Unsupported);
+    assert_eq!(backend.read_selection("Slack", 10), Err(refused(RefusalReason::NoSelection)));
+    assert_eq!(api.posted(), chord(MAC_VK_ANSI_C));
+    assert!(api.board.contents.lock().unwrap().is_none());
+}
+
+#[test]
+fn a_copy_is_not_tried_where_it_would_do_harm_or_cannot_be_undone() {
+    // A secure field stays as the tree says.
+    let api = FakeMac::new();
+    assert_eq!(copying(&api, RefusalReason::SensitiveField).read_selection("Safari", 10), Err(refused(RefusalReason::SensitiveField)));
+    // A terminal would get the paste on its command line.
+    for terminal in ["Terminal", "iTerm2", "Термінал"] {
+        assert_eq!(copying(&api, RefusalReason::Unsupported).read_selection(terminal, 10), Err(refused(RefusalReason::Terminal)));
+    }
+    // A pasteboard that could not be put back as it was.
+    let mut fake = Arc::try_unwrap(FakeMac::new()).ok().unwrap();
+    fake.board.complete = false;
+    let incomplete = Arc::new(fake);
+    assert_eq!(copying(&incomplete, RefusalReason::Unsupported).read_selection("Slack", 10), Err(refused(RefusalReason::ClipboardUnrestorable)));
+    // No pasteboard: the tree's own refusal.
+    let boardless = FakeMac::new();
+    boardless.no_board.store(true, Ordering::SeqCst);
+    assert_eq!(copying(&boardless, RefusalReason::NoSelection).read_selection("Slack", 10), Err(refused(RefusalReason::NoSelection)));
+    assert!(api.posted().is_empty() && incomplete.posted().is_empty() && boardless.posted().is_empty());
+}
+
+#[test]
+fn a_copy_whose_pasteboard_cannot_come_back_is_an_error() {
+    let api = FakeMac::new();
+    api.board.no_write.store(true, Ordering::SeqCst);
+    let backend = copying(&api, RefusalReason::Unsupported);
+    copies(&api, "ghbdtn");
+    assert!(matches!(backend.read_selection("Slack", 10), Err(SelectionError::Failed(_))));
+}
+
+#[test]
+fn a_copied_selection_is_pasted_over_and_selected_back() {
+    let api = FakeMac::new();
+    let backend = copying(&api, RefusalReason::Unsupported);
+    let copied = SelectedText { text: "ghbdtn".to_owned(), source: SOURCE_CLIPBOARD.to_owned() };
+    assert_eq!(backend.replace_selection(&copied, "привет", Some(1)), Ok(true));
+    let posted = api.posted();
+    assert_eq!(posted[..4], chord(MAC_VK_ANSI_V)[..]);
+    assert_eq!(posted.len(), 4 + 2 + 2 * 6);
+    assert!(posted[5..posted.len() - 1].iter().all(|input| input.keycode == MAC_VK_LEFT_ARROW && input.shift));
+    assert_eq!(*api.board.text.lock().unwrap(), "привет");
+    assert_eq!(api.board.contents.lock().unwrap().as_ref().unwrap().items[0][0].1, b"mine".to_vec());
+    assert_eq!(api.current_input_source(), RUSSIAN);
 }
