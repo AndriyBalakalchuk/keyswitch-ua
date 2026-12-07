@@ -742,14 +742,21 @@ impl EngineCore {
         }
         let selected = match self.backend.read_selection(app, window) {
             Ok(selected) => selected,
-            Err(SelectionError::Refused(_)) => return,
+            Err(SelectionError::Refused(refused)) => {
+                logsetup::info(LOGGER, &format!("selection refused: {}", refused.reason.as_str()));
+                return;
+            }
             Err(SelectionError::Failed(err)) => {
                 logsetup::warning(LOGGER, &format!("selection read failed: {err}"));
                 return;
             }
         };
-        let Ok(text) = checked_selection(&selected.text) else {
-            return;
+        let text = match checked_selection(&selected.text) {
+            Ok(text) => text,
+            Err(refused) => {
+                logsetup::info(LOGGER, &format!("selection refused: {}", refused.reason.as_str()));
+                return;
+            }
         };
         let current_group = self.backend.current_group().map_or(self.current_group, i64::from);
         let Ok(plan) = plan_selection_layout(text, current_group, layout_codes) else {
@@ -765,7 +772,9 @@ impl EngineCore {
                     self.update_group(target, layout_codes.to_vec());
                 }
             }
-            Err(SelectionError::Refused(_)) => {}
+            Err(SelectionError::Refused(refused)) => {
+                logsetup::info(LOGGER, &format!("selection replace refused: {}", refused.reason.as_str()));
+            }
             Err(SelectionError::Failed(err)) => {
                 logsetup::warning(LOGGER, &format!("selection replace failed: {err}"));
             }

@@ -36,7 +36,7 @@ use ks_backend::constants::{
     ALT_MASK, COMPLETED_ACTION_EVENT_COUNT, CONTROL_MASK, LOCK_MASK, POINTER_EVENT_GROUP, SHIFT_MASK,
     SUPER_MASK, UNICODE_PACKET_KEY_NAME,
 };
-use ks_backend::selected_text::{SOURCE_CLIPBOARD, SOURCE_UIA};
+use ks_backend::selected_text::SOURCE_CLIPBOARD;
 use ks_backend::{
     BackendError, BackendProbe, FocusInfo, HookGap, InputBackend, InputDelay, InputDelayReport, Injection, KeyDisposition,
     KeyEvent, KeyFilter, KeyListener, RefusalReason, ScreenAnchor, SelectedText, SelectionError, SelectionRefused,
@@ -2212,6 +2212,14 @@ impl Inner {
         };
         match reader.read_selection(window) {
             Ok(selected) => Ok(selected),
+            // UI Automation that sees no selection is not the last word: VS Code (Monaco's hidden textarea) and Notepad of
+            // Windows 11 show UI Automation none while the program copies one, as the macOS backend found with Cmd+C. The
+            // copy decides, and it changes nothing where there is truly nothing selected.
+            Err(SelectionError::Refused(refusal))
+                if matches!(refusal.reason, RefusalReason::NoSelection | RefusalReason::Unsupported) =>
+            {
+                Ok(None)
+            }
             Err(SelectionError::Refused(refusal)) => Err(refusal),
             // A provider that fails tells no more than one that is missing.
             Err(SelectionError::Failed(_)) => Ok(None),
@@ -2308,7 +2316,7 @@ impl Inner {
     /// pasted instead, where UI Automation can show it selected (`pasted_selection`).
     fn replace_selection(
         &self,
-        selected: &SelectedText,
+        _selected: &SelectedText,
         replacement: &str,
         final_group: Option<i32>,
     ) -> Result<bool, SelectionError> {
@@ -2343,10 +2351,10 @@ impl Inner {
         {
             return Err(refused(RefusalReason::FocusChanged));
         }
+        // A selection copied rather than read through UI Automation is pasted there too: typed, it loses characters just
+        // the same; UI Automation then may not confirm it, and the clipboard comes back after the full wait.
         let pasted_into = clipboard.filter(|clipboard| {
-            steps.is_some()
-                && selected.source == SOURCE_UIA
-                && SLOW_INPUT_FIELD_CLASSES.contains(&clipboard.window_class(field).as_str())
+            steps.is_some() && SLOW_INPUT_FIELD_CLASSES.contains(&clipboard.window_class(field).as_str())
         });
         let reselected = if let Some(clipboard) = pasted_into {
             self.pasted_selection(clipboard, field, replacement, &reselect.concat())?

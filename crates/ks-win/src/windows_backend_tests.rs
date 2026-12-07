@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Condvar, mpsc};
 
 use super::*;
+use ks_backend::selected_text::SOURCE_UIA;
 use crate::constants::VK_LCONTROL as CTRL;
 
 const ENGLISH_HKL: i64 = 0x0000_0409;
@@ -2561,6 +2562,19 @@ fn a_console_is_left_alone() {
     assert!(api.sent().is_empty());
 }
 
+/// VS Code (Monaco's hidden textarea) and Notepad of Windows 11 show UI Automation no selection while they copy one.
+#[test]
+fn a_selection_ui_automation_does_not_see_is_copied() {
+    for reason in [RefusalReason::NoSelection, RefusalReason::Unsupported] {
+        let api = FakeWindowsAPI::with_clipboard();
+        let reader = script(|script| script.answer = Err(refusing(reason)));
+        let selected = reading_backend(&api, &reader).read_selection("Code", SELECTION_FIXTURE_WINDOW).unwrap();
+        assert_eq!(selected, selected_by(SOURCE_CLIPBOARD, "ghbdtn"));
+        assert_eq!(api.sent(), [copy_keys()]);
+        assert_eq!(api.state().written, [saved_clipboard()]);
+    }
+}
+
 #[test]
 fn a_refusal_of_ui_automation_stands() {
     let api = FakeWindowsAPI::with_clipboard();
@@ -2909,12 +2923,21 @@ fn a_clipboard_not_given_back_is_an_error() {
 }
 
 #[test]
-fn a_selection_read_from_the_clipboard_or_another_field_is_typed() {
+fn a_selection_copied_in_notepad_is_pasted_too() {
     let api = pasting_api();
     let subject = reading_backend(&api, &showing("пр", 0));
     subject.replace_selection(&selected_by(SOURCE_CLIPBOARD, "gh"), "пр", None).unwrap();
+    assert_eq!(api.state().written, [ours(), saved_clipboard()]);
+    assert_eq!(api.sent()[0][..paste_keys().len()], paste_keys()[..]);
+}
+
+#[test]
+fn a_selection_in_another_field_is_typed() {
+    let api = pasting_api();
+    let subject = reading_backend(&api, &showing("пр", 0));
     api.state().window_classes.insert(WINDOWS_FAKE_HWND, "Edit".to_owned());
     subject.replace_selection(&selected_by(SOURCE_UIA, "gh"), "пр", None).unwrap();
+    subject.replace_selection(&selected_by(SOURCE_CLIPBOARD, "gh"), "пр", None).unwrap();
     assert!(api.state().written.is_empty());
     assert!(api.sent().iter().all(|batch| batch[0].unicode));
 }
