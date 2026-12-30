@@ -12,8 +12,8 @@ use ks_backend::constants::{ALT_MASK, CONTROL_MASK, LOCK_MASK, SHIFT_MASK};
 use ks_backend::{BackendError, ScreenAnchor};
 use objc2::msg_send;
 
-use crate::constants::{DISPATCH_TIME_NOW, CF_STRING_ENCODING_UTF8, CF_STRING_MAX_BYTES, CF_NUMBER_SINT32_TYPE, UC_MODIFIER_SHIFT, UC_MODIFIER_ALPHA_LOCK, UC_MODIFIER_OPTION, UC_MODIFIER_CONTROL, WINDOW_LIST_ON_SCREEN_ONLY, WINDOW_LIST_EXCLUDE_DESKTOP, NULL_WINDOW_ID, NORMAL_WINDOW_LAYER, EVENT_TAP_DISABLED_BY_TIMEOUT, EVENT_TAP_DISABLED_BY_USER_INPUT, EVENT_LEFT_MOUSE_DOWN, EVENT_RIGHT_MOUSE_DOWN, EVENT_OTHER_MOUSE_DOWN, EVENT_SCROLL_WHEEL, EVENT_SOURCE_USER_DATA_FIELD, KEYBOARD_EVENT_KEYCODE_FIELD, EVENT_FLAGS_CHANGED, EVENT_KEY_DOWN, EVENT_MARK_INJECTED, EVENT_MARK_REPLAYED, MACOS_MAIN_THREAD_WAIT_SECONDS, MACOS_TAP_MAIN_THREAD_WAIT_SECONDS, MACOS_LAYOUT_SWITCH_WAIT_SECONDS, UC_KEY_TRANSLATE_BUFFER_CHARACTERS, UC_KEY_ACTION_DISPLAY, UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK, SESSION_EVENT_TAP, EVENT_FLAG_ALPHA_SHIFT, EVENT_KEY_UP, HEAD_INSERT_EVENT_TAP, EVENT_TAP_OPTION_DEFAULT, EVENT_TAP_RUN_LOOP_SLICE_SECONDS, SELECTION_CLIPBOARD_TIMEOUT_SECONDS, PASTEBOARD_TEXT_TYPE, PASTEBOARD_TRANSIENT_TYPES, AX_SUCCESS, AX_VALUE_TYPE_CF_RANGE};
-use crate::macos_backend::{MacAPI, MacBackendError, MacPasteboardAPI, NativeInput, NativeKeyEvent, PasteboardContents, TapListener, TapReady, modifier_pressed};
+use crate::constants::{DISPATCH_TIME_NOW, CF_STRING_ENCODING_UTF8, CF_STRING_MAX_BYTES, CF_NUMBER_SINT32_TYPE, UC_MODIFIER_SHIFT, UC_MODIFIER_ALPHA_LOCK, UC_MODIFIER_OPTION, UC_MODIFIER_CONTROL, WINDOW_LIST_ON_SCREEN_ONLY, WINDOW_LIST_EXCLUDE_DESKTOP, NULL_WINDOW_ID, NORMAL_WINDOW_LAYER, EVENT_TAP_DISABLED_BY_TIMEOUT, EVENT_TAP_DISABLED_BY_USER_INPUT, EVENT_LEFT_MOUSE_DOWN, EVENT_RIGHT_MOUSE_DOWN, EVENT_OTHER_MOUSE_DOWN, EVENT_SCROLL_WHEEL, EVENT_SOURCE_USER_DATA_FIELD, KEYBOARD_EVENT_KEYCODE_FIELD, EVENT_FLAGS_CHANGED, EVENT_KEY_DOWN, EVENT_MARK_INJECTED, EVENT_MARK_REPLAYED, MACOS_MAIN_THREAD_WAIT_SECONDS, MACOS_TAP_MAIN_THREAD_WAIT_SECONDS, MACOS_LAYOUT_SWITCH_WAIT_SECONDS, UC_KEY_TRANSLATE_BUFFER_CHARACTERS, UC_KEY_ACTION_DISPLAY, UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK, SESSION_EVENT_TAP, EVENT_FLAG_ALPHA_SHIFT, EVENT_KEY_UP, HEAD_INSERT_EVENT_TAP, EVENT_TAP_OPTION_DEFAULT, EVENT_TAP_RUN_LOOP_SLICE_SECONDS, SELECTION_CLIPBOARD_TIMEOUT_SECONDS, PASTEBOARD_TEXT_TYPE, PASTEBOARD_TRANSIENT_TYPES, AX_ERROR_CANNOT_COMPLETE, AX_MESSAGING_TIMEOUT_SECONDS, AX_SUCCESS, FIRST_KEY_WINDOW_NUMBER, AX_VALUE_TYPE_CF_RANGE};
+use crate::macos_backend::{KeyWindow, MacAPI, MacBackendError, MacPasteboardAPI, NativeInput, NativeKeyEvent, PasteboardContents, TapListener, TapReady, modifier_pressed};
 use crate::macos_context::{AccessibilityAPI, SelectionAccessibilityAPI};
 use crate::macos_main_thread::MainThreadRunner;
 use crate::macos_objc::{Id, frontmost_application, string, text_of};
@@ -47,6 +47,7 @@ unsafe extern "C" {
     fn CFRunLoopAddSource(run_loop: CFRef, source: CFRef, mode: CFRef);
     fn CFRunLoopRemoveSource(run_loop: CFRef, source: CFRef, mode: CFRef);
     fn CFRunLoopRunInMode(mode: CFRef, seconds: f64, return_after_source: bool) -> i32;
+    fn CFEqual(first: CFRef, second: CFRef) -> bool;
     fn CFGetTypeID(reference: CFRef) -> c_ulong;
     fn CFStringGetTypeID() -> c_ulong;
     static kCFRunLoopCommonModes: CFRef;
@@ -115,6 +116,7 @@ unsafe extern "C" {
     fn AXUIElementCreateSystemWide() -> CFRef;
     fn AXUIElementCreateApplication(process: i32) -> CFRef;
     fn AXUIElementCopyAttributeValue(element: CFRef, name: CFRef, value: *mut CFRef) -> i32;
+    fn AXUIElementSetMessagingTimeout(element: CFRef, seconds: f32) -> i32;
     fn AXValueGetValue(value: CFRef, kind: u32, output: *mut c_void) -> bool;
     fn AXUIElementSetAttributeValue(element: CFRef, name: CFRef, value: CFRef) -> i32;
     fn AXUIElementIsAttributeSettable(element: CFRef, name: CFRef, settable: *mut bool) -> i32;
@@ -273,6 +275,15 @@ struct State {
     tap_source: AtomicUsize,
     stop: AtomicBool,
     tap_thread: Mutex<Option<ThreadId>>,
+    key_window: Mutex<NumberedWindow>,
+}
+
+/// The accessibility element of the window that last took the keyboard, retained, and the number given to it. Elements
+/// have no public number of their own, but two references to one window are equal.
+#[derive(Default)]
+struct NumberedWindow {
+    element: usize,
+    count: i64,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -514,6 +525,47 @@ impl MacAPI for NativeMacAPI {
     fn front_window(&self) -> (i64, i32) {
         let (window, process, _) = self.window_in_front();
         (window, process)
+    }
+
+    fn key_window(&self, process: i32) -> KeyWindow {
+        let mut value: CFRef = std::ptr::null();
+        // SAFETY: the created objects are released here; the value is written by the call and owned by this function.
+        let status = unsafe {
+            let name = CFStringCreateWithCString(std::ptr::null(), c"AXFocusedWindow".as_ptr(), CF_STRING_ENCODING_UTF8);
+            if name.is_null() {
+                return KeyWindow::Unknown;
+            }
+            let application = AXUIElementCreateApplication(process);
+            if application.is_null() {
+                CFRelease(name);
+                return KeyWindow::Unknown;
+            }
+            AXUIElementSetMessagingTimeout(application, AX_MESSAGING_TIMEOUT_SECONDS);
+            let status = AXUIElementCopyAttributeValue(application, name, &raw mut value);
+            CFRelease(application);
+            CFRelease(name);
+            status
+        };
+        if status == AX_ERROR_CANNOT_COMPLETE {
+            return KeyWindow::Busy;
+        }
+        if status != AX_SUCCESS || value.is_null() {
+            return KeyWindow::Unknown;
+        }
+        let mut known = locked(&self.state.key_window);
+        // SAFETY: both references are owned; the one not kept is released.
+        unsafe {
+            if known.element != 0 && CFEqual(known.element.pointer::<c_void>(), value) {
+                CFRelease(value);
+            } else {
+                if known.element != 0 {
+                    CFRelease(known.element.pointer::<c_void>());
+                }
+                known.element = value.to::<usize>();
+                known.count += 1;
+            }
+        }
+        KeyWindow::Known(FIRST_KEY_WINDOW_NUMBER + known.count)
     }
 
     fn current_process_id(&self) -> i32 {

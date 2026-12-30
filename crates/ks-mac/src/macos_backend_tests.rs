@@ -64,6 +64,7 @@ struct FakeMac {
     caps: AtomicBool,
     trusted: AtomicBool,
     window: AtomicU64,
+    key_window: Mutex<KeyWindow>,
     tap: Mutex<Option<TapListener>>,
     tap_stopped: (Mutex<bool>, Condvar),
     tap_error: Mutex<Option<MacBackendError>>,
@@ -89,6 +90,7 @@ impl FakeMac {
             caps: AtomicBool::new(false),
             trusted: AtomicBool::new(true),
             window: AtomicU64::new(10),
+            key_window: Mutex::new(KeyWindow::Unknown),
             tap: Mutex::new(None),
             tap_stopped: (Mutex::new(false), Condvar::new()),
             tap_error: Mutex::new(None),
@@ -158,6 +160,9 @@ impl MacAPI for FakeMac {
     fn front_window(&self) -> (i64, i32) {
         let window = self.window.load(Ordering::SeqCst).bits::<i64>();
         (window, if window == 99 { 4242 } else { 1 })
+    }
+    fn key_window(&self, _process: i32) -> KeyWindow {
+        *self.key_window.lock().unwrap()
     }
     fn current_process_id(&self) -> i32 {
         4242
@@ -734,6 +739,32 @@ fn the_focused_window_knows_whether_it_is_ours() {
     assert!(backend.focused_window().unwrap().own);
     api.window.store(0, Ordering::SeqCst);
     assert_eq!(backend.focused_window(), None);
+}
+
+/// A browser's suggestions open above its window while the address is typed; the keys still go to the window below.
+#[test]
+fn a_popup_above_the_window_does_not_take_the_focus() {
+    let api = FakeMac::new();
+    let backend = backend(&api);
+    let window = || backend.focused_window().unwrap().window;
+    let answer = |answer| *api.key_window.lock().unwrap() = answer;
+    answer(KeyWindow::Known(500));
+    assert_eq!(window(), 500);
+    api.window.store(11, Ordering::SeqCst);
+    assert_eq!(window(), 500, "a popup on top is not another place");
+    answer(KeyWindow::Busy);
+    assert_eq!(window(), 500, "no answer is not another window");
+    answer(KeyWindow::Known(501));
+    assert_eq!(window(), 501);
+    // A program that names no window is known by the topmost one, and nothing old is kept for it.
+    answer(KeyWindow::Unknown);
+    assert_eq!(window(), 11);
+    answer(KeyWindow::Busy);
+    assert_eq!(window(), 11);
+    // Our own window is never asked about.
+    answer(KeyWindow::Known(502));
+    api.window.store(99, Ordering::SeqCst);
+    assert_eq!(window(), 99);
 }
 
 #[test]

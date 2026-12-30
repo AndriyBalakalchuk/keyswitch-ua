@@ -214,6 +214,17 @@ pub type TapListener = Arc<dyn Fn(NativeKeyEvent) -> bool + Send + Sync>;
 /// Called on the tap's thread once the tap is in place.
 pub type TapReady = Box<dyn FnOnce() + Send>;
 
+/// The window of a program that takes the keyboard, as `MacAPI::key_window` tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyWindow {
+    /// A number that stays the same while the same window takes the keyboard.
+    Known(i64),
+    /// The program did not answer in time: nothing says that the window changed.
+    Busy,
+    /// The program names no such window.
+    Unknown,
+}
+
 /// Everything the backend needs from macOS, and nothing else.
 pub trait MacAPI: Send + Sync {
     fn input_sources(&self) -> Result<Vec<String>, MacBackendError>;
@@ -230,6 +241,9 @@ pub trait MacAPI: Send + Sync {
     fn focused_window(&self) -> i64 {
         self.front_window().0
     }
+    /// The window of `process` that takes the keyboard. It asks that program and may wait for it, so it is never called on
+    /// the tap's thread.
+    fn key_window(&self, process: i32) -> KeyWindow;
     fn current_process_id(&self) -> i32;
     fn input_anchor(&self) -> Option<ScreenAnchor>;
     fn caps_lock_enabled(&self) -> bool;
@@ -463,6 +477,8 @@ struct Inner {
     /// Held by the engine's thread across posts and layout waits. The tap's thread never takes it.
     inject_lock: Mutex<()>,
     tap_revivals: AtomicU64,
+    /// The process and the window `focused_window` last had from `MacAPI::key_window`.
+    last_key_window: Mutex<Option<(i32, i64)>>,
     /// The accessibility side of the selection hotkeys, made on first use (`read_selection`).
     selection_access: Mutex<Option<Arc<dyn SelectionAccess>>>,
     selection_access_factory: SelectionAccessFactory,
@@ -515,6 +531,7 @@ impl MacBackend {
                 pointer_epoch: AtomicU64::new(0),
                 inject_lock: Mutex::new(()),
                 tap_revivals: AtomicU64::new(0),
+                last_key_window: Mutex::new(None),
                 selection_access: Mutex::new(None),
                 selection_access_factory: parts.selection_access_factory,
             }),
@@ -630,6 +647,8 @@ impl InputBackend for MacBackend {
             return None;
         }
         let own = owner == api.current_process_id();
+        // Our own window is not asked about: the main thread that would answer may be waiting for the engine.
+        let window = if own { window } else { self.inner.key_window(owner).unwrap_or(window) };
         Some(FocusInfo { window, own, isolated_layout: api.layout_follows_window() })
     }
 
@@ -833,6 +852,22 @@ impl Inner {
             Some(place) if again[place].1 != *source && self.api.select_input_source(&again[place].1) => Ok(place.to::<i32>()),
             _ => Err(failed("macOS відмовилась перемкнути розкладку")),
         }
+    }
+
+    /// The window of `process` that takes the keyboard, None where the program does not name it.
+    ///
+    /// The list of windows on screen starts with the topmost one, and that may be a popup the keys do not go to: a browser
+    /// shows the suggestions of its address bar in a window of its own after the first letters, and the engine dropped
+    /// those letters as typed elsewhere (`нщг` became `нщu`).
+    fn key_window(&self, process: i32) -> Option<i64> {
+        let answer = self.api.key_window(process);
+        let mut last = lock(&self.last_key_window);
+        match answer {
+            KeyWindow::Known(window) => *last = Some((process, window)),
+            KeyWindow::Busy => {}
+            KeyWindow::Unknown => *last = None,
+        }
+        last.filter(|(owner, _)| *owner == process).map(|(_, window)| window)
     }
 
     fn hold_input(&self) {

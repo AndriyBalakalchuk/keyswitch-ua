@@ -183,6 +183,12 @@ pub const NULL_WINDOW_ID: u32 = 0;
 /// be mistaken for the focus.
 pub const NORMAL_WINDOW_LAYER: i32 = 0;
 pub const AX_SUCCESS: i32 = 0;
+/// kAXErrorCannotComplete: the program did not answer in time.
+pub const AX_ERROR_CANNOT_COMPLETE: i32 = -25204;
+/// How long a program is waited for when it is asked which of its windows takes the keyboard, once per key.
+pub const AX_MESSAGING_TIMEOUT_SECONDS: f32 = 0.25;
+/// The numbers given to windows named through accessibility start past every window number of the window list (32 bits).
+pub const FIRST_KEY_WINDOW_NUMBER: i64 = 1 << 32;
 /// `DISPATCH_TIME_NOW` of dispatch/time.h: a delay given to `dispatch_time` counts from now.
 pub const DISPATCH_TIME_NOW: u64 = 0;
 /// `AXValue` wrapping a `CFRange`, from AXValue.h.
