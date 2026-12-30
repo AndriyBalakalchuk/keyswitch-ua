@@ -5,16 +5,17 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::constants::{
     DOWNLOAD_CHUNK_BYTES, MAX_ASSET_BYTES, MAX_RELEASE_JSON_BYTES, MAX_RELEASE_NOTES_CHARACTERS,
-    PROGRESS_COMPLETE_PERCENT, UPDATE_REQUEST_TIMEOUT,
+    PROCESS_POLL_INTERVAL, PROGRESS_COMPLETE_PERCENT, UPDATE_REQUEST_TIMEOUT,
 };
 
 pub const REPOSITORY: &str = "AndriyBalakalchuk/keyswitch-ua";
@@ -32,6 +33,15 @@ pub const WINDOWS_INSTALLER_ARGUMENTS: [&str; 7] = [
     "/NORESTARTAPPLICATIONS",
     "/KEYSWITCHUPDATE=1",
 ];
+/// The arguments by which the installer only unpacks the program into the folder `/DIR` names (`IsTrial` of KeySwitch.iss): no
+/// shortcut, no uninstaller, and `KeySwitch` is neither stopped nor started.
+const UNPACKING_ARGUMENTS: [&str; 4] = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/KEYSWITCHTRIAL=1"];
+/// The folder beside the program where a new version is tried; the installer keeps the previous one there until the new one
+/// works (`UpdateFolderName` of KeySwitch.iss).
+pub const UPDATE_FOLDER_NAME: &str = "KeySwitch-update";
+/// With it the program starts and ends: no window, no keyboard hook, nothing written.
+pub const SELF_CHECK_ARGUMENT: &str = "--self-check";
+const WINDOWS_PROGRAM_NAME: &str = "KeySwitch.exe";
 
 /// An update feed, download or installer failed a required check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -743,11 +753,15 @@ impl Inner {
         }
     }
 
+    /// A release found stays with the error: its page can be opened, and it can be installed again at once.
     fn fail(&self, error: &dyn fmt::Display) {
-        self.transition(
-            UpdateSnapshot::new(UpdatePhase::Error, format!("Обновление не выполнено: {error}"), self.current.to_string()),
-            Some(false),
-        );
+        let message = format!("Оновлення не виконано: {error}");
+        let release = self.lock().release.clone();
+        let snapshot = match &release {
+            Some(release) => self.release_snapshot(UpdatePhase::Error, message, release, 0),
+            None => UpdateSnapshot::new(UpdatePhase::Error, message, self.current.to_string()),
+        };
+        self.transition(snapshot, Some(false));
     }
 
     fn check_worker(&self) {
@@ -897,18 +911,95 @@ impl UpdateController for UpdateManager {
     }
 }
 
+fn check_windows_installer(path: &Path) -> Result<(), UpdateError> {
+    if !path.is_file() {
+        return fail(format!("Файл інсталятора не знайдено: {}", path.display()));
+    }
+    let named = path.file_name().and_then(|name| name.to_str()).is_some_and(is_windows_installer_name);
+    if !named {
+        return fail("Назва інсталятора оновлення не пройшла перевірку");
+    }
+    Ok(())
+}
+
+/// Starts a program that shares no standard handles with this one, which may end before it.
+pub fn spawn_detached(path: &Path, arguments: &[&str]) -> io::Result<Child> {
+    Command::new(path).args(arguments).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+}
+
+/// Runs a program to its end. One that did not start, ended with a code of its own or did not end within `limit` is an error.
+pub fn run_to_end(path: &Path, arguments: &[&str], limit: Duration) -> io::Result<()> {
+    let mut child = spawn_detached(path, arguments)?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait()? {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => return Err(io::Error::other(format!("код завершення {}", status.code().unwrap_or(-1)))),
+            None if started.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::other(format!("робота не завершилася за {} с", limit.as_secs())));
+            }
+            None => thread::sleep(PROCESS_POLL_INTERVAL),
+        }
+    }
+}
+
+/// Starts the new version while the old one works, before it makes room for it: `installer` unpacks it beside the program in
+/// `folder`, and there it has to start and still be there `settle` later. An antivirus that takes it away
+/// takes the copy, and the program goes on. The folder is the program's own, for what the user allowed `KeySwitch` in his
+/// antivirus holds there. `run` runs a program to its end, as [`run_to_end`].
+pub fn try_windows_update(
+    installer: &Path,
+    folder: &Path,
+    run: &dyn Fn(&Path, &[&str]) -> io::Result<()>,
+    settle: Duration,
+) -> Result<(), UpdateError> {
+    check_windows_installer(installer)?;
+    let trial = folder.join(UPDATE_FOLDER_NAME);
+    // One left by a trial that was broken off.
+    let _ = fs::remove_dir_all(&trial);
+    let result = try_in(installer, &trial, run, settle);
+    let _ = fs::remove_dir_all(&trial);
+    result
+}
+
+fn try_in(
+    installer: &Path,
+    trial: &Path,
+    run: &dyn Fn(&Path, &[&str]) -> io::Result<()>,
+    settle: Duration,
+) -> Result<(), UpdateError> {
+    let directory = format!("/DIR={}", trial.display());
+    let mut arguments = UNPACKING_ARGUMENTS.to_vec();
+    arguments.push(&directory);
+    run(installer, &arguments)
+        .map_err(|error| UpdateError::new(format!("нова версія не розпакувалася ({error}). Далі працює попередня.")))?;
+    let program = trial.join(WINDOWS_PROGRAM_NAME);
+    let started = run(&program, &[SELF_CHECK_ARGUMENT]);
+    if started.is_ok() {
+        thread::sleep(settle);
+    }
+    // Why it did not start says less than that its file has gone.
+    let reason = if program.is_file() {
+        match started {
+            Ok(()) => return Ok(()),
+            Err(error) => format!("нова версія не запустилася ({error})"),
+        }
+    } else {
+        "файл нової версії зник, щойно його розпакували. Зазвичай його видаляє антивірус".to_owned()
+    };
+    fail(format!(
+        "{reason}. Далі працює попередня. Дозвольте KeySwitch UA в антивірусі та встановіть оновлення ще раз або завантажте інсталятор зі сторінки випуску."
+    ))
+}
+
 /// Check the name and existence of the installer, then start it with the arguments of an update.
 pub fn launch_windows_installer(
     path: &Path,
     spawn: &dyn Fn(&Path, &[&str]) -> io::Result<()>,
 ) -> Result<(), UpdateError> {
-    if !path.is_file() {
-        return fail(format!("Файл установщика не найден: {}", path.display()));
-    }
-    let named = path.file_name().and_then(|name| name.to_str()).is_some_and(is_windows_installer_name);
-    if !named {
-        return fail("Имя установщика обновления не прошло проверку");
-    }
+    check_windows_installer(path)?;
     spawn(path, &WINDOWS_INSTALLER_ARGUMENTS).map_err(|error| UpdateError::new(error.to_string()))
 }
 

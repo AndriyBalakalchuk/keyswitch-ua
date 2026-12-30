@@ -7,6 +7,12 @@ pub const BYTES_PER_MEBIBYTE: u64 = BYTES_PER_KIBIBYTE * BYTES_PER_KIBIBYTE;
 pub const APP_DIR_NAME_UNIX: &str = "keyswitch-ua";
 pub const APP_DIR_NAME_WINDOWS: &str = "KeySwitchUA";
 pub const SETTINGS_FILE_NAME: &str = "config.json";
+/// What the copy of a settings file that could not be understood is called, beside the file itself.
+pub const SETTINGS_BROKEN_SUFFIX: &str = ".broken";
+/// How many times the settings file is tried when another program (an antivirus, a backup, a cloud folder) holds it.
+pub const SETTINGS_BUSY_ATTEMPTS: u32 = 10;
+/// The pause between those tries.
+pub const SETTINGS_BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(30);
 
 /// Rotation budget for the minimal lifecycle log (`keyswitch-ua.log`).
 pub const DEFAULT_LOG_ROTATION: (u64, u64) = (512 * BYTES_PER_KIBIBYTE, 1);

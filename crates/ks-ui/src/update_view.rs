@@ -31,7 +31,8 @@ pub fn update_view(snapshot: &UpdateSnapshot, lang: UiLang, can_install_in_app: 
         UpdatePhase::Installing => format!("{} {}", s.update_installing_prefix, snapshot.available_version),
         UpdatePhase::Error => format!("{}: {}", s.update_error_prefix, snapshot.message),
     };
-    let available = snapshot.phase == UpdatePhase::Available;
+    // A release whose update failed is still there, and can be installed again without another check.
+    let available = snapshot.phase == UpdatePhase::Available || (snapshot.phase == UpdatePhase::Error && !snapshot.available_version.is_empty());
     UpdateView {
         status_text,
         check_enabled: !busy,
@@ -88,5 +89,12 @@ mod tests {
         let v_avail = update_view(&avail, UiLang::En, true);
         assert!(v_avail.check_enabled && v_avail.show_install && v_avail.install_enabled);
         assert_eq!(v_avail.status_text, "New version available 1.1.0");
+
+        // An update that failed can be tried again; a check that failed has nothing to install.
+        avail.phase = UpdatePhase::Error;
+        let v_failed = update_view(&avail, UiLang::Uk, true);
+        assert!(v_failed.check_enabled && v_failed.install_enabled && v_failed.open_release_enabled);
+        assert!(!update_view(&avail, UiLang::Uk, false).show_install);
+        assert!(!update_view(&UpdateSnapshot::new(UpdatePhase::Error, "", "1.0.0"), UiLang::Uk, true).show_install);
     }
 }

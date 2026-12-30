@@ -3,6 +3,7 @@
 use ks_backend::backend::InputBackend;
 use ks_config::logsetup;
 use ks_text::pyjson::{Indent, JsonOptions, json_dumps};
+use ks_updates::SELF_CHECK_ARGUMENT;
 use serde_json::json;
 
 use crate::windows_backend::WindowsBackend;
@@ -39,6 +40,9 @@ pub fn parse_arguments(arguments: &[String]) -> Parsed {
             "--version" => {
                 return Parsed::Exit { code: 0, stdout: format!("KeySwitch UA {VERSION}\n"), stderr: String::new() };
             }
+            // The program that is about to be updated asks whether this copy starts at all. Answered before the log, the settings
+            // and the single-instance mutex are touched: that program works, and this copy is gone a moment later.
+            SELF_CHECK_ARGUMENT => return Parsed::Exit { code: 0, stdout: String::new(), stderr: String::new() },
             "--hidden" => parsed.hidden = true,
             "--diagnose" => parsed.diagnose = true,
             "--no-engine" => parsed.no_engine = true,
@@ -130,6 +134,7 @@ mod tests {
     fn parses_cli_flags() {
         assert_eq!(parse_arguments(&["--hidden".into()]), Parsed::Run(Arguments { hidden: true, ..Arguments::default() }));
         assert!(matches!(parse_arguments(&["--version".into()]), Parsed::Exit { code: 0, .. }));
+        assert!(matches!(parse_arguments(&["--self-check".into()]), Parsed::Exit { code: 0, .. }));
         assert!(matches!(parse_arguments(&["--bad".into()]), Parsed::Exit { code: 2, .. }));
     }
 }

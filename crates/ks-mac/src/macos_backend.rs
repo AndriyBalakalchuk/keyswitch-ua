@@ -32,7 +32,8 @@ use ks_config::selection_commands::caret_steps;
 use ks_text::pystr;
 
 use crate::constants::{
-    CLIPBOARD_SNAPSHOT_MAX_BYTES, CYRILLIC_CODEPOINT_RANGE, EVENT_SCROLL_WHEEL, EVENT_TAP_DISABLED_BY_TIMEOUT, EVENT_TAP_DISABLED_BY_USER_INPUT,
+    CLIPBOARD_SNAPSHOT_MAX_BYTES, CYRILLIC_CODEPOINT_RANGE, EVENT_FLAG_COMMAND, EVENT_FLAG_DEVICE_LEFT_COMMAND, EVENT_FLAG_DEVICE_LEFT_SHIFT, EVENT_FLAG_NUMERIC_PAD, EVENT_FLAG_SECONDARY_FN, EVENT_FLAG_SHIFT,
+    EVENT_SCROLL_WHEEL, EVENT_TAP_DISABLED_BY_TIMEOUT, EVENT_TAP_DISABLED_BY_USER_INPUT,
     KEYBOARD_LISTENER_START_TIMEOUT_SECONDS, KEYBOARD_LISTENER_STOP_TIMEOUT_SECONDS, LAYOUT_SWITCH_POLL_SECONDS,
     LAYOUT_SWITCH_TIMEOUT_SECONDS, MAC_ALT_KEYS, MAC_CONTROL_KEYS, MAC_DEVICE_FLAGS_MASK, MAC_MODIFIER_DEVICE_FLAGS,
     MAC_MODIFIER_SHARED_FLAGS, MAC_SCRIPT_PROBE_KEYCODE, MAC_SHIFT_KEYS, MAC_SUPER_KEYS, MAC_TERMINAL_APPLICATIONS, MAC_VK_ANSI_C, MAC_VK_ANSI_V, MAC_VK_BACKSPACE,
@@ -165,6 +166,25 @@ impl NativeInput {
     #[must_use]
     pub const fn new(pressed: bool, keycode: u32) -> Self {
         NativeInput { pressed, keycode, replayed: false, shift: false, command: false }
+    }
+
+    /// The flags this key goes out with, given those the system made its event with.
+    ///
+    /// The system makes an event with the flags of the session as they are, and an arrow leaves Fn and the keypad among
+    /// them. The Shift let go after the arrows that select a converted text back carried that Fn along, and since a
+    /// modifier's event says which modifiers are down, macOS took Fn for held from then on: letters were shortcuts until the
+    /// user pressed Fn.
+    #[must_use]
+    pub fn flags(self, made: u64) -> u64 {
+        let mut flags = made;
+        if self.shift {
+            flags |= EVENT_FLAG_SHIFT | EVENT_FLAG_DEVICE_LEFT_SHIFT;
+        }
+        if self.command {
+            flags |= EVENT_FLAG_COMMAND | EVENT_FLAG_DEVICE_LEFT_COMMAND;
+        }
+        let modifier = MAC_MODIFIER_SHARED_FLAGS.iter().any(|(keycode, _)| *keycode == self.keycode);
+        if modifier && !self.pressed { flags & !(EVENT_FLAG_SECONDARY_FN | EVENT_FLAG_NUMERIC_PAD) } else { flags }
     }
 }
 
@@ -428,6 +448,8 @@ struct Inner {
     api: Arc<dyn MacAPI>,
     clock: Arc<dyn Clock>,
     sources: Mutex<Option<Vec<(String, String)>>>,
+    /// The layout the user types in when it is none of `sources`, looked for in the system's list once (`group_for_source`).
+    stranger: Mutex<String>,
     listener: Mutex<Option<KeyListener>>,
     key_filter: Mutex<Option<KeyFilter>>,
     thread: Mutex<Option<TapThread>>,
@@ -481,6 +503,7 @@ impl MacBackend {
                 api,
                 clock: parts.clock,
                 sources: Mutex::new(None),
+                stranger: Mutex::new(String::new()),
                 listener: Mutex::new(None),
                 key_filter: Mutex::new(None),
                 thread: Mutex::new(None),
@@ -586,7 +609,7 @@ impl InputBackend for MacBackend {
     }
 
     fn switch_group(&self, group: i32) -> Result<(), BackendError> {
-        self.inner.switch_group(group)
+        self.inner.switch_group(group).map(|_| ())
     }
 
     fn layout_codes(&self) -> Vec<String> {
@@ -657,6 +680,13 @@ impl Inner {
         if let Some(list) = lock(&self.sources).clone() {
             return Ok(list);
         }
+        self.look_for_sources()
+    }
+
+    /// The layouts in the system's list as it is now, remembered from here on. The user may add a layout while the program
+    /// runs, or put another in the place of one (Ukrainian for Ukrainian – PC), and macOS selects no layout that is not
+    /// enabled (`TISSelectInputSource`): the list read once at the start failed every switch to it until a restart.
+    fn look_for_sources(&self) -> Result<Vec<(String, String)>, MacBackendError> {
         let listed = self.api.input_sources()?;
         let api = self.api.clone();
         let list = select_sources(&listed, &move |keycode, state, source| api.translate_key(keycode, state, source))?;
@@ -665,8 +695,24 @@ impl Inner {
     }
 
     fn group_for_source(&self, source: &str) -> Result<i32, MacBackendError> {
-        let list = self.sources()?;
-        Ok(list.iter().position(|(_, id)| id == source).map_or(0, ks_cast::To::to::<i32>))
+        let place = |list: &[(String, String)]| list.iter().position(|(_, id)| id == source).map(ks_cast::To::to::<i32>);
+        if let Some(group) = place(&self.sources()?) {
+            lock(&self.stranger).clear();
+            return Ok(group);
+        }
+        // This runs at every key, so a layout that is no part of the list (an input method, a language not supported) is
+        // looked for once, until the user leaves it for a layout of the list.
+        let known = {
+            let mut stranger = lock(&self.stranger);
+            let known = source.is_empty() || *stranger == source;
+            source.clone_into(&mut stranger);
+            known
+        };
+        if known {
+            return Ok(0);
+        }
+        // Where the system's list has no two layouts now, the ones known stand.
+        Ok(self.look_for_sources().ok().and_then(|list| place(&list)).unwrap_or(0))
     }
 
     fn current_group(&self) -> Result<i32, MacBackendError> {
@@ -772,15 +818,21 @@ impl Inner {
         self.running.store(false, Ordering::Release);
     }
 
-    fn switch_group(&self, group: i32) -> Result<(), MacBackendError> {
+    /// Switches to the layout of `group` and says which group it is now: another one when the list of the system changed.
+    fn switch_group(&self, group: i32) -> Result<i32, MacBackendError> {
         let list = self.sources()?;
-        let Some((_, source)) = usize::try_from(group).ok().and_then(|idx| list.get(idx)) else {
+        let Some((code, source)) = usize::try_from(group).ok().and_then(|idx| list.get(idx)) else {
             return Err(failed(format!("Невідома група розкладки: {group}")));
         };
-        if !self.api.select_input_source(source) {
-            return Err(failed("macOS відмовилась перемкнути розкладку"));
+        if self.api.select_input_source(source) {
+            return Ok(group);
         }
-        Ok(())
+        // A layout taken out of the list while the program runs is not selected: the one of the same language is looked for.
+        let again = self.look_for_sources()?;
+        match again.iter().position(|(language, _)| language == code) {
+            Some(place) if again[place].1 != *source && self.api.select_input_source(&again[place].1) => Ok(place.to::<i32>()),
+            _ => Err(failed("macOS відмовилась перемкнути розкладку")),
+        }
     }
 
     fn hold_input(&self) {
@@ -1297,7 +1349,7 @@ impl Inner {
         if self.current_group()? == group {
             return Ok(());
         }
-        self.switch_group(group)?;
+        let group = self.switch_group(group)?;
         let deadline = self.clock.monotonic() + LAYOUT_SWITCH_TIMEOUT_SECONDS;
         while self.clock.monotonic() < deadline {
             if self.current_group()? == group {

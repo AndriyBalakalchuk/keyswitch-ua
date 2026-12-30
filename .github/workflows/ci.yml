@@ -147,6 +147,9 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "Installer failed ($($p.ExitCode))" }
           $app = "$env:LOCALAPPDATA\Programs\KeySwitchUA\KeySwitch.exe"
           & $app --version
+      - name: Update the running copy, and one an antivirus breaks
+        shell: pwsh
+        run: packaging\windows\test-update.ps1 -Setup (Get-ChildItem out\KeySwitch-Setup-*.exe).FullName
       - uses: actions/upload-artifact@v7
         with:
           name: keyswitch-release-windows-${{ matrix.architecture }}

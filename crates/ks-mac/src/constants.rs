@@ -130,6 +130,9 @@ pub const EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
 pub const EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
 pub const EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
 pub const EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
+/// An arrow carries both of these, held keys or not.
+pub const EVENT_FLAG_NUMERIC_PAD: u64 = 0x0020_0000;
+pub const EVENT_FLAG_SECONDARY_FN: u64 = 0x0080_0000;
 
 // Side-specific modifier bits of the same flags, from IOLLEvent.h (NX_DEVICE*KEYMASK). A flags-changed event carries no
 // "down" of its own: the bit of its key says it, and with both Shift keys held, releasing one clears only its own bit.

@@ -8,6 +8,8 @@ use crate::macos_context::SelectionAfter;
 
 const ABC: &str = "com.apple.keylayout.ABC";
 const RUSSIAN: &str = "com.apple.keylayout.Russian";
+const UKRAINIAN: &str = "com.apple.keylayout.Ukrainian";
+const UKRAINIAN_PC: &str = "com.apple.keylayout.Ukrainian-PC";
 const KEY_Z: u32 = 0x06;
 const KEY_Q: u32 = 0x0C;
 
@@ -49,7 +51,10 @@ impl MacPasteboardAPI for Board {
 }
 
 struct FakeMac {
-    sources: Vec<String>,
+    /// The system's list; the user may change it while the program runs.
+    sources: Mutex<Vec<String>>,
+    /// How many times the list was read.
+    listings: AtomicUsize,
     current: Mutex<String>,
     /// A switch the system accepts but never confirms.
     switch_ignored: AtomicBool,
@@ -75,7 +80,8 @@ struct FakeMac {
 impl FakeMac {
     fn new() -> Arc<FakeMac> {
         Arc::new(FakeMac {
-            sources: vec![ABC.into(), RUSSIAN.into()],
+            sources: Mutex::new(vec![ABC.into(), RUSSIAN.into()]),
+            listings: AtomicUsize::new(0),
             current: Mutex::new(ABC.into()),
             switch_ignored: AtomicBool::new(false),
             posted: Mutex::new(Vec::new()),
@@ -102,13 +108,15 @@ impl FakeMac {
 
 impl MacAPI for FakeMac {
     fn input_sources(&self) -> Result<Vec<String>, MacBackendError> {
-        Ok(self.sources.clone())
+        self.listings.fetch_add(1, Ordering::SeqCst);
+        Ok(self.sources.lock().unwrap().clone())
     }
     fn current_input_source(&self) -> String {
         self.current.lock().unwrap().clone()
     }
     fn select_input_source(&self, identifier: &str) -> bool {
-        if self.refuses_switch.load(Ordering::SeqCst) {
+        // `TISSelectInputSource`: "the input source must be enabled".
+        if self.refuses_switch.load(Ordering::SeqCst) || !self.sources.lock().unwrap().iter().any(|source| source == identifier) {
             return false;
         }
         if !self.switch_ignored.load(Ordering::SeqCst) {
@@ -117,8 +125,9 @@ impl MacAPI for FakeMac {
         true
     }
     fn translate_key(&self, keycode: u32, state: u32, source: &str) -> String {
-        let russian = source == RUSSIAN;
+        let russian = source != ABC;
         let letter = match (keycode, russian) {
+            (1, _) if source == UKRAINIAN || source == UKRAINIAN_PC => "і",
             (KEY_Z, false) => "z",
             (KEY_Z, true) => "я",
             (KEY_Q, false) => "q",
@@ -254,16 +263,16 @@ fn a_modifier_is_down_by_its_own_side_bit_where_the_event_has_one() {
     let both_shifts = EVENT_FLAG_DEVICE_LEFT_SHIFT_BIT | EVENT_FLAG_DEVICE_RIGHT_SHIFT_BIT;
     assert!(modifier_pressed(MAC_VK_SHIFT, both_shifts));
     // The left Shift went up while the right one is held: the shared bit is still set, the left bit is not.
-    assert!(!modifier_pressed(MAC_VK_SHIFT, crate::constants::EVENT_FLAG_SHIFT | EVENT_FLAG_DEVICE_RIGHT_SHIFT_BIT));
-    assert!(modifier_pressed(MAC_VK_RIGHT_SHIFT, crate::constants::EVENT_FLAG_SHIFT | EVENT_FLAG_DEVICE_RIGHT_SHIFT_BIT));
+    assert!(!modifier_pressed(MAC_VK_SHIFT, EVENT_FLAG_SHIFT | EVENT_FLAG_DEVICE_RIGHT_SHIFT_BIT));
+    assert!(modifier_pressed(MAC_VK_RIGHT_SHIFT, EVENT_FLAG_SHIFT | EVENT_FLAG_DEVICE_RIGHT_SHIFT_BIT));
     // No side bits at all: the shared bit decides.
-    assert!(modifier_pressed(MAC_VK_COMMAND, crate::constants::EVENT_FLAG_COMMAND));
+    assert!(modifier_pressed(MAC_VK_COMMAND, EVENT_FLAG_COMMAND));
     assert!(!modifier_pressed(MAC_VK_COMMAND, 0));
     // Caps Lock is never a held key, whatever its flag says.
     assert!(!modifier_pressed(MAC_VK_CAPS_LOCK, crate::constants::EVENT_FLAG_ALPHA_SHIFT));
 }
 
-const EVENT_FLAG_DEVICE_LEFT_SHIFT_BIT: u64 = crate::constants::EVENT_FLAG_DEVICE_LEFT_SHIFT;
+const EVENT_FLAG_DEVICE_LEFT_SHIFT_BIT: u64 = EVENT_FLAG_DEVICE_LEFT_SHIFT;
 const EVENT_FLAG_DEVICE_RIGHT_SHIFT_BIT: u64 = crate::constants::EVENT_FLAG_DEVICE_RIGHT_SHIFT;
 
 #[test]
@@ -287,6 +296,64 @@ fn the_layouts_are_chosen_by_what_a_key_types() {
     );
     let no_second: Vec<String> = vec!["us".to_owned()];
     assert!(select_sources(&no_second, &translate).is_err());
+}
+
+#[test]
+fn a_layout_replaced_while_the_program_runs_is_found_again() {
+    let api = FakeMac::new();
+    *api.sources.lock().unwrap() = vec![ABC.into(), UKRAINIAN.into(), RUSSIAN.into()];
+    let mac = backend(&api);
+    mac.sources().unwrap();
+    // Ukrainian – PC takes the place of Ukrainian, at another place of the list: the switch goes to the same language.
+    *api.sources.lock().unwrap() = vec![ABC.into(), RUSSIAN.into(), UKRAINIAN_PC.into()];
+    assert_eq!(mac.inner.switch_group_confirmed(1), Ok(()));
+    assert_eq!(*api.current.lock().unwrap(), UKRAINIAN_PC);
+    assert_eq!(mac.layout_codes(), ["us", "ru", "ua"]);
+    assert_eq!(mac.current_group(), Ok(2));
+    // Taken away with none in its place: the switch fails, and the next one knows the layouts there are.
+    *api.sources.lock().unwrap() = vec![ABC.into(), RUSSIAN.into()];
+    assert!(mac.switch_group(2).is_err());
+    assert_eq!(mac.layout_codes(), ["us", "ru"]);
+    // One macOS refuses all the same is an error.
+    api.refuses_switch.store(true, Ordering::SeqCst);
+    assert!(mac.switch_group(1).is_err());
+}
+
+#[test]
+fn a_layout_added_while_the_program_runs_joins_the_list_when_it_is_picked() {
+    let api = FakeMac::new();
+    let mac = backend(&api);
+    assert_eq!(mac.current_group(), Ok(0));
+    api.sources.lock().unwrap().push(UKRAINIAN.into());
+    UKRAINIAN.clone_into(&mut api.current.lock().unwrap());
+    assert_eq!(mac.current_group(), Ok(2));
+    assert_eq!(mac.layout_codes(), ["us", "ru", "ua"]);
+    // An input method is no layout of the list: it is looked for once, not at every key.
+    let before = api.listings.load(Ordering::SeqCst);
+    "com.apple.inputmethod.Kotoeri".clone_into(&mut api.current.lock().unwrap());
+    for _ in 0..5 {
+        assert_eq!(mac.current_group(), Ok(0));
+    }
+    assert_eq!(api.listings.load(Ordering::SeqCst), before + 1);
+    // With one layout left there is nothing to switch between, and the list known stands.
+    *api.sources.lock().unwrap() = vec![ABC.into()];
+    "com.apple.keylayout.French".clone_into(&mut api.current.lock().unwrap());
+    assert_eq!(mac.current_group(), Ok(0));
+    assert_eq!(mac.layout_codes().len(), 3);
+}
+
+#[test]
+fn a_modifier_let_go_after_an_arrow_takes_no_fn_along() {
+    let arrow = EVENT_FLAG_SECONDARY_FN | EVENT_FLAG_NUMERIC_PAD;
+    // The release was made while the arrow's Fn was still among the flags of the session.
+    assert_eq!(NativeInput::new(false, MAC_VK_SHIFT).flags(arrow | EVENT_FLAG_COMMAND), EVENT_FLAG_COMMAND);
+    assert_eq!(NativeInput::new(false, MAC_VK_COMMAND).flags(arrow), 0);
+    // The arrow itself keeps its own, and every key the flags of Shift and Command it goes out with.
+    let back = NativeInput { shift: true, ..NativeInput::new(false, MAC_VK_LEFT_ARROW) };
+    assert_eq!(back.flags(arrow), arrow | EVENT_FLAG_SHIFT | EVENT_FLAG_DEVICE_LEFT_SHIFT);
+    assert_eq!(NativeInput::new(true, MAC_VK_SHIFT).flags(arrow), arrow);
+    let paste = NativeInput { command: true, ..NativeInput::new(true, MAC_VK_ANSI_V) };
+    assert_eq!(paste.flags(0), EVENT_FLAG_COMMAND | EVENT_FLAG_DEVICE_LEFT_COMMAND);
 }
 
 #[test]
@@ -1023,8 +1090,8 @@ fn a_tap_switched_off_by_the_person_is_switched_on_again_too() {
 
 #[test]
 fn with_no_layouts_a_key_passes() {
-    let mut api = FakeMac::new();
-    Arc::get_mut(&mut api).unwrap().sources = Vec::new();
+    let api = FakeMac::new();
+    api.sources.lock().unwrap().clear();
     let backend = backend(&api);
     assert!(!backend.handle_native(native(true, KEY_Z)));
 }

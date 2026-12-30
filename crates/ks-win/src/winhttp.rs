@@ -1,22 +1,27 @@
 //! The HTTP transport of the updater on Windows: `WinHTTP`, with TLS and the proxy settings of the system.
 //!
 //! Redirects are followed by `WinHTTP` (at most ten, never from https to http); the address the response ended at is
-//! handed to the updater, which accepts only the addresses it knows. `launch_windows_installer` starts the
-//! downloaded installer and compiles everywhere.
+//! handed to the updater, which accepts only the addresses it knows. `try_windows_update` and
+//! `launch_windows_installer` start the downloaded installer and compile everywhere.
 
 #![cfg_attr(windows, expect(unsafe_code, reason = "calls into Win32"))]
 use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
-use ks_updates::{UpdateError, WINDOWS_INSTALLER_ARGUMENTS};
+use ks_updates::UpdateError;
+use ks_updates::constants::{UPDATE_TRIAL_SETTLE, UPDATE_TRIAL_STEP_TIMEOUT};
+
+/// Whether the new version starts on this computer: tried in the folder of this program, which works meanwhile.
+pub fn try_windows_update(path: &Path) -> Result<(), UpdateError> {
+    let program = std::env::current_exe().map_err(|error| UpdateError::new(error.to_string()))?;
+    let folder = program.parent().unwrap_or(&program);
+    ks_updates::try_windows_update(path, folder, &|path, arguments| ks_updates::run_to_end(path, arguments, UPDATE_TRIAL_STEP_TIMEOUT), UPDATE_TRIAL_SETTLE)
+}
 
 /// Run the installer of an update, detached, after the updater has checked its name and digest.
 pub fn launch_windows_installer(path: &Path) -> Result<(), UpdateError> {
     ks_updates::launch_windows_installer(path, &|path: &Path, arguments: &[&str]| -> io::Result<()> {
-        debug_assert_eq!(arguments, WINDOWS_INSTALLER_ARGUMENTS);
-        // The installer must not share the standard handles of a program that is about to be closed.
-        Command::new(path).args(arguments).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ())
+        ks_updates::spawn_detached(path, arguments).map(|_| ())
     })
 }
 

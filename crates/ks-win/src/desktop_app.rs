@@ -24,7 +24,7 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::ExitProcess;
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, PostMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MSG, MessageBoxW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, TranslateMessage, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
@@ -38,7 +38,7 @@ use crate::windows_context::WindowsFieldReader;
 use crate::windows_instance::WindowsSingleInstance;
 use crate::windows_native::wide;
 use crate::windows_system::WindowsAutostartManager;
-use crate::winhttp::{WinHttpOpener, launch_windows_installer};
+use crate::winhttp::{WinHttpOpener, launch_windows_installer, try_windows_update};
 
 const LOGGER: &str = "keyswitch.desktop_ui";
 const WM_POSTED: u32 = WM_APP + 1;
@@ -272,12 +272,30 @@ fn create_host_window() -> Option<HWND> {
     }
 }
 
+/// The status line of the settings window has room for the start of the reason only, so the whole of it, with what to do, is
+/// said in a message box. It has a thread of its own: the update ends as failed at once, whenever the user closes the box.
+fn tell_of_failed_update(reason: &str) {
+    let text = wide(&format!("Оновлення не встановлено: {reason}"));
+    let _ = std::thread::Builder::new().name("keyswitch-update-message".into()).spawn(move || {
+        let title = wide("KeySwitch UA");
+        // SAFETY: both texts end with a zero and outlive the call; a box without an owner has its own message loop.
+        unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND) };
+    });
+}
+
 fn build_updates() -> Arc<dyn UpdateController> {
     let dir = data_dir().join("updates");
     let Ok(manager) = UpdateManager::with_opener(VERSION, dir, Arc::new(WinHttpOpener)) else {
         return Arc::new(NoUpdates::new(VERSION));
     };
     let install_request = Arc::new(|path: &Path| -> Result<(), UpdateError> {
+        // The new version is tried while this one works: one that an antivirus takes away, or that does not start here,
+        // leaves the user with the program there is.
+        if let Err(error) = try_windows_update(path) {
+            logsetup::warning(LOGGER, &format!("the new version failed its trial: {error}"));
+            tell_of_failed_update(&error.to_string());
+            return Err(error);
+        }
         launch_windows_installer(path)?;
         post(Box::new(quit));
         Ok(())

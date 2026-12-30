@@ -48,6 +48,7 @@ use ks_text::pystr;
 use ks_text::russian_text::{SECONDS, quantity};
 
 use crate::constants::{
+    SHORTCUT_KEY_UP_POLL_SECONDS, SHORTCUT_KEY_UP_WAIT_SECONDS,
     ALT_KEYS, CF_UNICODETEXT, CHROMIUM_WINDOW_CLASS, CLIPBOARD_SNAPSHOT_MAX_BYTES, CONSOLE_WINDOW_CLASSES, CONTROL_KEYS, DWORD_MASK,
     ENGINE_HOLD_MAX_MS, HELD_KEY_RETRY_POLL_SECONDS, HELD_KEY_RETRY_SECONDS, HOOK_SILENCE_MS, KEY_IN_FLIGHT_POLL_SECONDS, KEY_IN_FLIGHT_WAIT_SECONDS,
     KEYBOARD_LISTENER_START_TIMEOUT_SECONDS, KEYBOARD_LISTENER_STOP_TIMEOUT_SECONDS, LANG_ENGLISH, LANG_RUSSIAN, LANG_UKRAINIAN,
@@ -182,6 +183,8 @@ pub trait WindowsAPI: Send + Sync {
     fn caps_lock_enabled(&self) -> bool;
     /// `GetAsyncKeyState`: whether the key is down on the keyboard right now.
     fn key_down(&self, virtual_key: u32) -> bool;
+    /// `GetAsyncKeyState`: whether the system has Ctrl, Alt or Win down right now, whatever the hook has seen.
+    fn shortcut_key_down(&self) -> bool;
     /// `GetTickCount`: milliseconds since boot, the clock of a hook's key time.
     fn tick_count(&self) -> i64;
     /// `GetLastInputInfo`: the time of the newest key or pointer event of the session, on the clock of `tick_count`.
@@ -1689,6 +1692,25 @@ impl Inner {
         self.alt_or_super_down() || lock(&self.hook).pressed.intersects(&CONTROL_KEYS)
     }
 
+    /// Whether Ctrl, Alt and Win are up for the window as well as by the hook's books, a key-up on its way waited for.
+    ///
+    /// The engine hears of a key-up from inside the hook's answer, and the window gets it only after that answer and those
+    /// of the other programs' hooks. A correction started by a double Ctrl or a hotkey with Ctrl could overtake it: the first
+    /// Backspace then deleted a whole word, and the others took the word before.
+    fn shortcut_keys_are_up(&self) -> bool {
+        if self.shortcut_modifier_down() {
+            return false;
+        }
+        let deadline = self.clock.monotonic() + SHORTCUT_KEY_UP_WAIT_SECONDS;
+        while self.api.shortcut_key_down() {
+            if self.clock.monotonic() >= deadline {
+                return false;
+            }
+            self.clock.sleep(SHORTCUT_KEY_UP_POLL_SECONDS);
+        }
+        true
+    }
+
     /// Forget a modifier whose release went where the hook does not reach.
     ///
     /// A UAC prompt, the Ctrl+Alt+Del screen or an elevated window takes the key-up of a modifier held when it appeared,
@@ -1825,7 +1847,7 @@ impl Inner {
                 // pressed when the function is called might interfere with the events that this function generates",
                 // SendInput, Microsoft Learn). The engine waits for every key to come up, but by its own books: a
                 // modifier whose key-down the hook has passed on and the engine has not taken yet is down all the same.
-                if self.shortcut_modifier_down() {
+                if !self.shortcut_keys_are_up() {
                     return Err(failed("Нажат Ctrl, Alt или Win; текст не изменён"));
                 }
                 // The layout is switched first so that the deletion and the replacement travel in one SendInput call:

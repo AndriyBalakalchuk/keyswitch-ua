@@ -45,6 +45,12 @@ pub const TRANSLATIONS_KEPT_MAX: usize = 4096;
 pub const KEY_IN_FLIGHT_WAIT_SECONDS: f64 = 0.005;
 /// Step at which `hold_input` looks again for that key.
 pub const KEY_IN_FLIGHT_POLL_SECONDS: f64 = 0.0005;
+/// How long a correction waits for the key-up of a Ctrl, Alt or Win the hook has answered to reach the window
+/// (`Inner::shortcut_keys_are_up`): until then the Backspaces would be shortcuts. Past this the key is taken as held and the
+/// text is left as it is.
+pub const SHORTCUT_KEY_UP_WAIT_SECONDS: f64 = 0.5;
+/// Step at which it looks again.
+pub const SHORTCUT_KEY_UP_POLL_SECONDS: f64 = 0.001;
 /// How long a held key that `SendInput` did not take is offered again, counted anew after each key it took, before the
 /// keys still held are given up. A refusal that passes ("the input was already blocked by another thread", SendInput,
 /// Microsoft Learn) then costs the user nothing; one that lasts is not waited out: typed later, the keys would land in
